@@ -1,0 +1,48 @@
+{
+  "id": "docker-vps",
+  "displayName": "Docker on your own server (SSH + Docker Compose)",
+  "detectFiles": [
+    "Dockerfile",
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml"
+  ],
+  "cliInstall": null,
+  "buildsInDeploy": false,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "IMG_TAG=\"$DEPLOY_SHA\"\nIMAGE=\"ghcr.io/$(echo \"$GITHUB_REPOSITORY\" | tr \"[:upper:]\" \"[:lower:]\"):$IMG_TAG\"\ndocker build -t \"$IMAGE\" .\necho \"$GITHUB_TOKEN\" | docker login ghcr.io -u \"$GITHUB_ACTOR\" --password-stdin\ndocker push \"$IMAGE\"\nset -e\numask 077; mkdir -p ~/.ssh\nprintf \"%s\\n\" \"$VPS_SSH_KEY\" > ~/.ssh/ship_safely_key\nprintf \"%s\\n\" \"$VPS_KNOWN_HOSTS\" > ~/.ssh/known_hosts\nHOST=\"$VPS_HOST_STAGING\"\nSSH=\"ssh -i $HOME/.ssh/ship_safely_key -o StrictHostKeyChecking=yes $VPS_USER@$HOST\"\n$SSH \"mkdir -p ~/{{app.name}}-staging\"\nscp -i \"$HOME/.ssh/ship_safely_key\" -o StrictHostKeyChecking=yes \"${SHIP_COMPOSE_FILE:-compose.yaml}\" \"$VPS_USER@$HOST:~/{{app.name}}-staging/compose.yaml\"\necho \"$GITHUB_TOKEN\" | $SSH \"docker login ghcr.io -u $GITHUB_ACTOR --password-stdin\"\n$SSH \"cd ~/{{app.name}}-staging && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-staging pull && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-staging up -d --remove-orphans\"",
+    "deployProduction": "IMG_TAG=\"$DEPLOY_SHA\"\nIMAGE=\"ghcr.io/$(echo \"$GITHUB_REPOSITORY\" | tr \"[:upper:]\" \"[:lower:]\"):$IMG_TAG\"\ndocker build -t \"$IMAGE\" .\necho \"$GITHUB_TOKEN\" | docker login ghcr.io -u \"$GITHUB_ACTOR\" --password-stdin\ndocker push \"$IMAGE\"\nset -e\numask 077; mkdir -p ~/.ssh\nprintf \"%s\\n\" \"$VPS_SSH_KEY\" > ~/.ssh/ship_safely_key\nprintf \"%s\\n\" \"$VPS_KNOWN_HOSTS\" > ~/.ssh/known_hosts\nHOST=\"$VPS_HOST_PRODUCTION\"\nSSH=\"ssh -i $HOME/.ssh/ship_safely_key -o StrictHostKeyChecking=yes $VPS_USER@$HOST\"\n$SSH \"mkdir -p ~/{{app.name}}-production\"\nscp -i \"$HOME/.ssh/ship_safely_key\" -o StrictHostKeyChecking=yes \"${SHIP_COMPOSE_FILE:-compose.yaml}\" \"$VPS_USER@$HOST:~/{{app.name}}-production/compose.yaml\"\necho \"$GITHUB_TOKEN\" | $SSH \"docker login ghcr.io -u $GITHUB_ACTOR --password-stdin\"\n$SSH \"cd ~/{{app.name}}-production && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-production pull && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-production up -d --remove-orphans\"",
+    "rollback": "IMG_TAG=\"$ROLLBACK_SHA\"\nIMAGE=\"ghcr.io/$(echo \"$GITHUB_REPOSITORY\" | tr \"[:upper:]\" \"[:lower:]\"):$IMG_TAG\"\nset -e\numask 077; mkdir -p ~/.ssh\nprintf \"%s\\n\" \"$VPS_SSH_KEY\" > ~/.ssh/ship_safely_key\nprintf \"%s\\n\" \"$VPS_KNOWN_HOSTS\" > ~/.ssh/known_hosts\nHOST=\"$VPS_HOST_PRODUCTION\"\nSSH=\"ssh -i $HOME/.ssh/ship_safely_key -o StrictHostKeyChecking=yes $VPS_USER@$HOST\"\n$SSH \"mkdir -p ~/{{app.name}}-production\"\nscp -i \"$HOME/.ssh/ship_safely_key\" -o StrictHostKeyChecking=yes \"${SHIP_COMPOSE_FILE:-compose.yaml}\" \"$VPS_USER@$HOST:~/{{app.name}}-production/compose.yaml\"\necho \"$GITHUB_TOKEN\" | $SSH \"docker login ghcr.io -u $GITHUB_ACTOR --password-stdin\"\n$SSH \"cd ~/{{app.name}}-production && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-production pull && APP_IMAGE=$IMAGE docker compose -p {{app.name}}-production up -d --remove-orphans\"",
+    "canary": null,
+    "setEnv": "case \"$NAME\" in \"\"|*[!A-Za-z0-9_]*) echo \"bad NAME\"; exit 1;; esac\ncase \"$VALUE\" in \"\"|*[!0-9]*) echo \"VALUE must be an integer\"; exit 1;; esac\nset -e\numask 077; mkdir -p ~/.ssh\nprintf \"%s\\n\" \"$VPS_SSH_KEY\" > ~/.ssh/ship_safely_key\nprintf \"%s\\n\" \"$VPS_KNOWN_HOSTS\" > ~/.ssh/known_hosts\nHOST=\"$VPS_HOST_PRODUCTION\"\nSSH=\"ssh -i $HOME/.ssh/ship_safely_key -o StrictHostKeyChecking=yes $VPS_USER@$HOST\"\n$SSH \"cd ~/{{app.name}}-production && { grep -v \\\"^$NAME=\\\" .env 2>/dev/null || true; echo \\\"$NAME=$VALUE\\\"; } > .env.new && mv .env.new .env && docker compose -p {{app.name}}-production up -d\""
+  },
+  "secrets": [
+    "VPS_HOST_STAGING",
+    "VPS_HOST_PRODUCTION",
+    "VPS_USER",
+    "VPS_SSH_KEY",
+    "VPS_KNOWN_HOSTS"
+  ],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "A single Compose stack has no traffic split. The canary is a feature flag: ROLLOUT_<FLAG> is written to the .env file next to docker-compose.yml on the server and the stack is restarted (the compose file must list env_file: .env). Percentages are integers 0-100."
+  },
+  "autoDeploy": {
+    "howToDisable": "Nothing deploys to your server by itself. If you run an auto-updater such as Watchtower on the server, stop it (docker stop watchtower), and delete any older deploy workflow or webhook that pushes to the server, so only the ship-safely workflows change what runs."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://docs.docker.com/reference/cli/docker/compose/pull/",
+    "https://docs.docker.com/reference/cli/docker/compose/up/",
+    "https://docs.docker.com/compose/how-tos/environment-variables/set-environment-variables/",
+    "https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry"
+  ]
+}

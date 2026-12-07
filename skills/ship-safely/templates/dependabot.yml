@@ -1,0 +1,18 @@
+# Written by ship-safely. Dependabot keeps the actions used by the workflows in
+# .github/workflows up to date: once a week it opens a pull request when a pinned action has a
+# new release (most actions are pinned to a commit SHA, which never changes by itself).
+# Each update is an ordinary pull request, so it goes through the same checks as any change.
+# The workflows are rendered from ship-safely's templates, so the next re-render (setting up
+# again, or changing ship-safely.json) puts the old pins back. To keep an update, update the
+# ship-safely skill itself, then render again.
+# ship-safely never overwrites this file once it exists; add other ecosystems here freely.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release before proposing it, so a hijacked or broken release has time
+    # to be noticed and pulled before it reaches your workflows.
+    cooldown:
+      default-days: 7

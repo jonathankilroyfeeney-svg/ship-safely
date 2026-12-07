@@ -1,0 +1,3 @@
+# Exact public strings that may appear in files although they match a personal pattern.
+# See tools/check-personal.mjs. Keep this list to the repository's own address.
+jonathankilroyfeeney-svg/ship-safely

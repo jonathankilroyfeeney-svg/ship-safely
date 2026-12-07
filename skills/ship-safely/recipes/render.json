@@ -1,0 +1,46 @@
+{
+  "id": "render",
+  "displayName": "Render",
+  "detectFiles": [
+    "render.yaml"
+  ],
+  "cliInstall": null,
+  "buildsInDeploy": false,
+  "deploysFromGit": true,
+  "commands": {
+    "deployStaging": "curl -fsS \"${RENDER_DEPLOY_HOOK_STAGING}&ref=${DEPLOY_SHA}\"",
+    "deployProduction": "node \"$GITHUB_WORKSPACE/trusted/.github/ship-safely/render-deploy.mjs\" --hook-env RENDER_DEPLOY_HOOK_PRODUCTION --ref \"$DEPLOY_SHA\" --wait",
+    "rollback": "node \"$GITHUB_WORKSPACE/trusted/.github/ship-safely/render-deploy.mjs\" --hook-env RENDER_DEPLOY_HOOK_PRODUCTION --ref \"$ROLLBACK_SHA\" --wait",
+    "canary": null,
+    "setEnv": "curl -fsS -X PUT \"https://api.render.com/v1/services/$RENDER_SERVICE_ID_PRODUCTION/env-vars/$NAME\" -H \"Authorization: Bearer $RENDER_API_KEY_PRODUCTION\" -H \"Content-Type: application/json\" -d \"{\\\"value\\\":\\\"$VALUE\\\"}\"\nnode \"$GITHUB_WORKSPACE/trusted/.github/ship-safely/render-deploy.mjs\" --hook-env RENDER_DEPLOY_HOOK_PRODUCTION --ref \"$DEPLOY_SHA\" --wait"
+  },
+  "secrets": [
+    "RENDER_DEPLOY_HOOK_STAGING",
+    "RENDER_DEPLOY_HOOK_PRODUCTION",
+    "RENDER_API_KEY_PRODUCTION",
+    "RENDER_SERVICE_ID_PRODUCTION"
+  ],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "Render documents no traffic splitting between deploys. The canary is a feature flag: ROLLOUT_<FLAG> is raised 5, 25, 100 with commands.setEnv (an API call that saves the variable, then a deploy hook that redeploys the release commit so it takes effect, waiting until that deploy is live)."
+  },
+  "autoDeploy": {
+    "howToDisable": "Render: open each service (staging and production), Settings, find \"Auto-Deploy\", and choose \"Off\". Deploying a specific commit by hook also turns auto-deploys off. Then push a harmless commit to main and confirm no new deploy starts."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://render.com/docs/deploy-hooks",
+    "https://render.com/docs/deploys",
+    "https://api-docs.render.com/reference/update-env-var",
+    "https://render.com/docs/configure-environment-variables",
+    "https://render.com/docs/preview-environments",
+    "https://api-docs.render.com/reference/retrieve-deploy",
+    "https://api-docs.render.com/reference/list-deploys"
+  ]
+}

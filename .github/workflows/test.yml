@@ -1,0 +1,76 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  # The workflows ship-safely writes into a user's repo are checked here too: every sample project
+  # is rendered to tests/.tmp/rendered/<fixture>/ and actionlint reads the result.
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Render every sample project
+        run: node tools/render-fixtures.mjs
+      - name: Lint this repo's workflows and the rendered ones
+        uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
+        with:
+          files: ".github/workflows/*.yml,tests/.tmp/rendered/*/.github/workflows/*.yml"
+          # deploy-staging.yml uses concurrency queue: max (GitHub accepts it; actionlint does not
+          # know the key yet). Only that one message is ignored; the dots stand for the space and
+          # quote characters, which this action's flag splitting would otherwise break apart.
+          flags: -ignore unexpected.key..queue..for..concurrency..section
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # gitleaks lists a pull request's commits.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Needed only when this repo is owned by an organization; a personal account does not need
+          # it. If the secret is not set, this is empty and personal repos run without a license.
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          # Findings go in the job log only, never in a pull request comment.
+          GITLEAKS_ENABLE_COMMENTS: "false"

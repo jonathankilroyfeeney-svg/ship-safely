@@ -1,0 +1,49 @@
+{
+  "id": "vercel",
+  "displayName": "Vercel",
+  "detectFiles": [
+    "vercel.json",
+    ".vercel"
+  ],
+  "cliInstall": "npm i -g --ignore-scripts vercel@68.6.0",
+  "buildsInDeploy": true,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "export VERCEL_PROJECT_ID=\"$VERCEL_PROJECT_ID_STAGING\" && vercel pull --yes --environment=production --token=\"$VERCEL_TOKEN\" && vercel build --prod --token=\"$VERCEL_TOKEN\" && vercel deploy --prebuilt --prod --token=\"$VERCEL_TOKEN\"",
+    "deployProduction": "export VERCEL_PROJECT_ID=\"$VERCEL_PROJECT_ID_PRODUCTION\" && vercel pull --yes --environment=production --token=\"$VERCEL_TOKEN\" && vercel build --prod --token=\"$VERCEL_TOKEN\" && vercel deploy --prebuilt --prod --token=\"$VERCEL_TOKEN\"",
+    "rollback": "export VERCEL_PROJECT_ID=\"$VERCEL_PROJECT_ID_PRODUCTION\"\nvercel pull --yes --environment=production --token=\"$VERCEL_TOKEN\"\nvercel build --prod --token=\"$VERCEL_TOKEN\"\nGOOD_URL=\"$(vercel deploy --prebuilt --prod --skip-domain --token=\"$VERCEL_TOKEN\")\"\nif [ -n \"$CANARY_DEPLOYMENT\" ]; then\n  vercel rolling-release abort --deployment=\"$GOOD_URL\" --token=\"$VERCEL_TOKEN\"\nelse\n  vercel promote \"$GOOD_URL\" --yes --token=\"$VERCEL_TOKEN\"\nfi",
+    "canary": "export VERCEL_PROJECT_ID=\"$VERCEL_PROJECT_ID_PRODUCTION\"\nif [ -z \"$CANARY_DEPLOYMENT\" ]; then\n  vercel pull --yes --environment=production --token=\"$VERCEL_TOKEN\"\n  vercel build --prod --token=\"$VERCEL_TOKEN\"\n  CANARY_DEPLOYMENT=\"$(vercel deploy --prebuilt --prod --skip-domain --token=\"$VERCEL_TOKEN\")\"\n  STAGES=\"\"\n  for s in $(echo \"$CANARY_STEPS\" | tr \",\" \" \"); do [ \"$s\" -lt 100 ] && STAGES=\"$STAGES --stage=$s\"; done\n  vercel rolling-release update --enable --advancement-type=manual-approval $STAGES --token=\"$VERCEL_TOKEN\"\n  vercel rolling-release start --deployment=\"$CANARY_DEPLOYMENT\" --yes --token=\"$VERCEL_TOKEN\"\n  echo \"canary_deployment=$CANARY_DEPLOYMENT\" >> \"$GITHUB_OUTPUT\"\nelse\n  vercel rolling-release approve --deployment=\"$CANARY_DEPLOYMENT\" --currentStageIndex=$((STEP_INDEX - 1)) --token=\"$VERCEL_TOKEN\"\nfi",
+    "setEnv": "export VERCEL_PROJECT_ID=\"$VERCEL_PROJECT_ID_PRODUCTION\"\nvercel env add \"$NAME\" --environment production --value \"$VALUE\" --no-sensitive --force --yes --token=\"$VERCEL_TOKEN\"\nvercel pull --yes --environment=production --token=\"$VERCEL_TOKEN\"\nvercel build --prod --token=\"$VERCEL_TOKEN\"\nvercel deploy --prebuilt --prod --token=\"$VERCEL_TOKEN\""
+  },
+  "secrets": [
+    "VERCEL_TOKEN",
+    "VERCEL_ORG_ID",
+    "VERCEL_PROJECT_ID_STAGING",
+    "VERCEL_PROJECT_ID_PRODUCTION"
+  ],
+  "canary": {
+    "method": "native",
+    "planRequired": "Vercel Pro or Enterprise (Pro: one project). On Hobby the skill offers the feature-flag canary instead.",
+    "howTo": "Vercel Rolling Releases: the new deployment is created without taking the production domain, then served to a growing percentage of visitors (5, 25, 100). Enable it once under Project Settings, then Build & Deployment, then Rolling Releases; also turn on Skew Protection. Each widening is a manual approval."
+  },
+  "autoDeploy": {
+    "howToDisable": "Vercel: add {\"git\":{\"deploymentEnabled\":{\"main\":false}}} to vercel.json (this stops Git deploys of main but keeps pull-request previews), commit it, then push a harmless commit and confirm no new production deployment appears. Dashboard fallback: Project Settings, then Git, then disconnect the repository (this also removes PR previews)."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://vercel.com/docs/cli/deploy",
+    "https://vercel.com/kb/guide/how-can-i-use-github-actions-with-vercel",
+    "https://vercel.com/docs/rolling-releases",
+    "https://vercel.com/docs/cli/rolling-release",
+    "https://vercel.com/docs/cli/rollback",
+    "https://vercel.com/docs/cli/promote",
+    "https://vercel.com/docs/cli/env",
+    "https://vercel.com/docs/project-configuration/git-configuration",
+    "https://vercel.com/docs/instant-rollback"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "id": "expo-eas",
+  "displayName": "Expo EAS Update (over-the-air)",
+  "detectFiles": [
+    "eas.json"
+  ],
+  "cliInstall": "npm i -g --ignore-scripts eas-cli@28.1.1",
+  "buildsInDeploy": true,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "eas update --channel staging --environment preview --message \"staging $DEPLOY_SHA\" --non-interactive",
+    "deployProduction": "eas update --channel production --environment production --message \"release $DEPLOY_SHA\" --non-interactive",
+    "rollback": "eas update --channel production --environment production --message \"rollback to $ROLLBACK_REF\" --force-end-active-rollout --non-interactive",
+    "canary": "if [ -z \"$CANARY_GROUP\" ]; then\n  eas update --channel production --environment production --message \"canary $DEPLOY_SHA\" --rollout-percentage \"$PERCENT\" --non-interactive\nelse\n  eas update:edit \"$CANARY_GROUP\" --rollout-percentage \"$PERCENT\" --non-interactive\nfi",
+    "setEnv": null
+  },
+  "secrets": [
+    "EXPO_TOKEN"
+  ],
+  "canary": {
+    "method": "ota",
+    "planRequired": null,
+    "howTo": "EAS Update per-update rollout: the first step publishes with --rollout-percentage 5, later steps raise it with \"eas update:edit\" (25, then 100). Users outside the rollout keep the previous update. Only one rollout can run per branch, platform and runtime version. Store releases (App Store / Play) are guided separately, see mobile-stores.md."
+  },
+  "autoDeploy": {
+    "howToDisable": "EAS Update does not publish from Git by itself. If you set up an EAS Workflow (a file in .eas/workflows/) or the GitHub Action expo/expo-github-action, remove its push-to-main trigger so only the ship-safely workflows publish. Keep the pull-request preview action if you use it."
+  },
+  "appKinds": [
+    "mobile-ota"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://docs.expo.dev/eas-update/rollouts/",
+    "https://docs.expo.dev/eas-update/deployment/",
+    "https://docs.expo.dev/eas-update/rollbacks/",
+    "https://docs.expo.dev/eas/cli/",
+    "https://docs.expo.dev/eas-update/github-actions/"
+  ]
+}

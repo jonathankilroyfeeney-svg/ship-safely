@@ -1,0 +1,46 @@
+{
+  "id": "railway",
+  "displayName": "Railway",
+  "detectFiles": [
+    "railway.json",
+    "railway.toml"
+  ],
+  "cliInstall": "npm i -g @railway/cli@5.77.2",
+  "buildsInDeploy": false,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "RAILWAY_TOKEN=\"$RAILWAY_TOKEN_STAGING\" railway up --ci --service \"$RAILWAY_SERVICE\"",
+    "deployProduction": "RAILWAY_TOKEN=\"$RAILWAY_TOKEN_PRODUCTION\" railway up --ci --service \"$RAILWAY_SERVICE\"",
+    "rollback": "RAILWAY_TOKEN=\"$RAILWAY_TOKEN_PRODUCTION\" railway up --ci --service \"$RAILWAY_SERVICE\"",
+    "canary": null,
+    "setEnv": "printf \"%s\" \"$VALUE\" | RAILWAY_TOKEN=\"$RAILWAY_TOKEN_PRODUCTION\" railway variable set \"$NAME\" --stdin --service \"$RAILWAY_SERVICE\""
+  },
+  "secrets": [
+    "RAILWAY_TOKEN_STAGING",
+    "RAILWAY_TOKEN_PRODUCTION",
+    "RAILWAY_SERVICE"
+  ],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "Railway documents no percentage traffic split. The canary is a feature flag: ROLLOUT_<FLAG> is raised 5, 25, 100 with commands.setEnv (setting a variable triggers a redeploy by default)."
+  },
+  "autoDeploy": {
+    "howToDisable": "Railway: open the project, choose the staging environment, then the service, Settings, find the GitHub automatic-deploy trigger and click \"Disable\". Repeat in the production environment. Then push a harmless commit to main and confirm no new deployment starts."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://docs.railway.com/cli/up",
+    "https://docs.railway.com/guides/cli",
+    "https://docs.railway.com/cli/variable",
+    "https://docs.railway.com/integrations/api",
+    "https://docs.railway.com/deployments/github-autodeploys",
+    "https://docs.railway.com/deployments/deployment-actions",
+    "https://docs.railway.com/environments"
+  ]
+}

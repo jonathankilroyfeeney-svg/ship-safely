@@ -1,0 +1,378 @@
+# deploy-staging: every push to main goes to staging, then gets checked there (health check,
+# smoke tests and a small load test for web apps), and the merged pull request gets a comment.
+# A hotfix is staged by running this workflow by hand on the hotfix branch:
+#   gh workflow run deploy-staging.yml --ref hotfix/your-branch
+# It always deploys the commit it runs on, so the release gate can find the staging deploy of a
+# commit by that commit's sha. A manual run on any other branch refuses at the first step.
+# Only this workflow deploys to staging; one staging deploy runs at a time.
+#   build    installs and builds the commit with no secrets, and hands the files to deploy.
+#   deploy   the only job with the staging secrets: it runs no project code, only the host CLI
+#            on the files the build job made. (Hosts whose deploy command must build the project
+#            itself with the token build here instead; the host's notes say which.)
+#   verify   health check, smoke tests and load test on staging, with no secrets.
+#   comment  tells the merged pull request how it went; it runs no code from the branch.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+name: deploy-staging
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One staging deploy at a time, and every waiting run keeps its place: queue: max holds the
+# pending runs in order instead of letting a newer one cancel an older one, so every merge to
+# main gets its own staging deploy and checks (the release gate looks for exactly that run).
+concurrency:
+  group: staging
+  cancel-in-progress: false
+  queue: max
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Only hotfix branches can be staged by hand
+        run: |
+          # A manual run deploys the branch it was started on; only hotfix/* may be staged that way.
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$GITHUB_REF" in
+              refs/heads/hotfix/?*) ;;
+              *)
+                echo "::error::Run this workflow by hand only on a hotfix branch: gh workflow run deploy-staging.yml --ref hotfix/your-branch (this run is on $GITHUB_REF). Merges to main stage themselves."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "Staging $GITHUB_SHA from $GITHUB_REF."
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Find the commit
+        id: commit
+        run: |
+          sha="$(git rev-parse HEAD)"
+          # Every value written to GITHUB_OUTPUT is checked whole, so a line break cannot add an
+          # output.
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::unexpected commit id: $sha"; exit 1; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Deploying $sha to staging."
+{{#if when.prebuilt}}
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+      - name: Build
+        run: |
+          {{run.build}}
+      - name: Pack the build
+        run: |
+          # The whole folder without the git history, as one file so modes and symlinks survive.
+          tar --exclude=./.git -czf "$RUNNER_TEMP/release.tgz" .
+      - name: Hand the build to the deploy job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release.tgz
+          retention-days: 1
+          if-no-files-found: error
+{{/if}}
+
+  deploy:
+    name: deploy-staging
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: staging
+    permissions:
+      contents: read
+{{#if when.packages}}
+      packages: write
+{{/if}}
+    steps:
+{{#if when.prebuilt}}
+      - name: Get the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/build
+      - name: Unpack the build
+        run: |
+          mkdir release
+          tar -xzf "$RUNNER_TEMP/build/release.tgz" -C release
+          # The build ran project code. Refuse a symlink that leads out of the build's folder: the
+          # deploy command would follow it to files on the runner.
+          root="$(cd release && pwd -P)"
+          bad=""
+          while IFS= read -r -d '' link; do
+            target="$(realpath -m -- "$link")"
+            case "$target" in "$root"|"$root"/*) ;; *) bad="$bad ${link#release/}" ;; esac
+          done < <(find release -type l -print0)
+          if [ -n "$bad" ]; then echo "::error::the build holds symlinks that point outside it:$bad"; exit 1; fi
+          echo "Unpacked the build."
+{{/if}}
+{{#if when.buildsInDeploy}}
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release
+          persist-credentials: false
+{{/if}}
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+{{#if when.buildsInDeploy}}
+      # This host's deploy command builds the project with the token present (see the host's
+      # notes), so the install and build run here, in the job that holds the staging secrets.
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        working-directory: release
+        run: |
+          {{commands.install}}
+      - name: Build
+        working-directory: release
+        run: |
+          {{run.build}}
+{{/if}}
+      - name: Find the Compose file
+        working-directory: release
+        run: |
+          # docker-vps reads SHIP_COMPOSE_FILE; other hosts ignore it.
+          for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+            if [ -f "$f" ]; then echo "SHIP_COMPOSE_FILE=$f" >> "$GITHUB_ENV"; break; fi
+          done
+      - name: Install the host CLI
+        # Outside the project folder, so no project setting (an .npmrc, say) changes the install.
+        working-directory: ${{ runner.temp }}
+        run: |
+          {{run.cliInstall}}
+      - name: Deploy to staging
+        id: deploy
+        working-directory: release
+        env:
+          DEPLOY_SHA: ${{ needs.build.outputs.sha }}
+          {{recipe.secretsEnvStaging}}
+        run: |
+          {{commands.deployStaging}}
+{{#if when.web}}
+
+  verify:
+    name: verify
+    needs:
+      - build
+      - deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build.outputs.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Health check
+        env:
+          # The commit this run staged: a health answer that names its commit must name this one.
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          node .github/ship-safely/synthetic-check.mjs "{{urls.staging}}" "{{urls.healthPath}}" --attempts 5 --expect-commit "$SHA"
+      - name: Smoke tests on staging (Playwright)
+        env:
+          BASE_URL: "{{urls.staging}}"
+          HEALTH_PATH: "{{urls.healthPath}}"
+        run: |
+          if [ ! -d tests/smoke ]; then
+            echo "::error::no tests ran: tests/smoke/ is missing (ship-safely's starter smoke test lives there)."
+            exit 1
+          fi
+          mkdir -p reports/junit
+          export PLAYWRIGHT_JUNIT_OUTPUT_FILE="$GITHUB_WORKSPACE/reports/junit/staging-smoke.xml"
+          # Run the smoke tests from a scratch folder with their own Playwright (an exact version,
+          # so every run uses the same one), so they do not depend on the project's tooling. Keep
+          # tests/smoke/ self-contained.
+          work="$RUNNER_TEMP/ship-safely-smoke"
+          mkdir -p "$work"
+          cp -R tests/smoke "$work/smoke"
+          cd "$work"
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --no-audit --no-fund --silent @playwright/test@1.65.2
+          npx playwright install --with-deps chromium
+          npx playwright test --config smoke/playwright.config.mjs --reporter=junit,list
+      - name: assert-tests-ran
+        run: node .github/ship-safely/assert-tests-ran.mjs reports/junit/staging-smoke.xml
+{{/if}}
+{{#if when.stress}}
+      - name: refuse-production
+        env:
+          TARGET_URL: "{{urls.staging}}"
+          PRODUCTION_URL: "{{urls.production}}"
+        run: |
+          # Stress tests only ever run against staging or the app started on the runner.
+          target="$(printf '%s' "$TARGET_URL" | tr '[:upper:]' '[:lower:]')"
+          target="${target%/}"
+          production="$(printf '%s' "$PRODUCTION_URL" | tr '[:upper:]' '[:lower:]')"
+          production="${production%/}"
+          if [ -z "$target" ]; then
+            echo "::error::Refusing to stress-test production or an unknown target: no target URL was found."
+            exit 1
+          fi
+          if [ "$target" = "$production" ]; then
+            echo "::error::Refusing to stress-test production ($TARGET_URL). Stress tests only run against staging or the app started on the runner."
+            exit 1
+          fi
+          echo "Stress target: $TARGET_URL"
+      - name: Set up k6
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+      - name: Load test on staging (k6)
+        uses: grafana/run-k6-action@54385d2a25c222a08b4a3aec6b653b8fb370a1ed # v1.6.0
+        with:
+          path: tests/load/smoke.js
+          disable-analytics: true
+          cloud-comment-on-pr: false
+        env:
+          BASE_URL: "{{urls.staging}}"
+          HEALTH_PATH: "{{urls.healthPath}}"
+          PRODUCTION_URL: "{{urls.production}}"
+          STRESS_VUS: "{{stress.vus}}"
+          STRESS_DURATION: "{{stress.duration}}"
+          STRESS_P95_MS: "{{stress.p95Ms}}"
+          STRESS_MAX_ERROR_RATE: "{{stress.maxErrorRate}}"
+{{/if}}
+
+  comment:
+    name: comment
+    needs:
+      - build
+      - deploy
+{{#if when.web}}
+      - verify
+{{/if}}
+    # Not when the branch guard refused the run: there is nothing to report on.
+    if: ${{ !cancelled() && needs.build.outputs.sha != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+{{#if when.web}}
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          VERIFY: ${{ needs.verify.result }}
+          STAGING_URL: "{{urls.staging}}"
+        run: |
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '.[0].number // empty' || true)"
+          if [ -z "$pr" ]; then
+            echo "No pull request found for $SHA; nothing to comment on."
+            exit 0
+          fi
+          if [ "$BUILD" = "success" ] && [ "$DEPLOY" = "success" ] && [ "$VERIFY" = "success" ]; then
+            body="Deployed to staging: $STAGING_URL (commit $SHA). Health check and smoke tests passed. Check the change there; once it is signed off, the pull request gets the staging-verified label and can go to production."
+          else
+            body="The staging deploy or its checks failed for commit $SHA. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Do not release this commit; revert or fix it first."
+          fi
+          gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body "$body"
+{{/if}}
+{{#if app.mobile}}
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.build.outputs.sha }}
+          BUILD: ${{ needs.build.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+        run: |
+          pr="$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '.[0].number // empty' || true)"
+          if [ -z "$pr" ]; then
+            echo "No pull request found for $SHA; nothing to comment on."
+            exit 0
+          fi
+          if [ "$BUILD" = "success" ] && [ "$DEPLOY" = "success" ]; then
+            body="Published to the staging channel (commit $SHA). Open the staging build of the app to check the change; once it is signed off, the pull request gets the staging-verified label and can go to production."
+          else
+            body="The staging update failed for commit $SHA. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Do not release this commit; revert or fix it first."
+          fi
+          gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body "$body"
+{{/if}}

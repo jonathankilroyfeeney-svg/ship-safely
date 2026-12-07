@@ -1,0 +1,154 @@
+# security: secret scan (gitleaks), dependency audit and code scanning on every pull request
+# (and hotfix push) and once a week. Code scanning is CodeQL on public repositories and Semgrep (open-source
+# rules) on private ones, because CodeQL on private repositories needs paid GitHub Code Security.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+name: security
+
+on:
+  pull_request:
+  # A hotfix branch is checked on every push too. For a hotfix the release gate counts only these
+  # runs, which test the exact commit that is released (and still run while its PR has a conflict).
+  push:
+    branches: ['hotfix/**']
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # gitleaks lists the pull request's commits; private repositories need this to allow it.
+      pull-requests: read
+{{#if github.public}}
+      security-events: write
+      actions: read
+{{/if}}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Secret scan (gitleaks)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Only needed when the repository belongs to an organization (free key from gitleaks.io).
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Dependency audit
+        run: |
+          # Fails on known high or critical vulnerabilities in the dependencies.
+          case "$SHIP_PM" in
+            npm) npm audit --audit-level=high ;;
+            pnpm) pnpm audit --audit-level high ;;
+            yarn)
+              if yarn --version | grep -q '^1\.'; then
+                yarn audit --level high
+              else
+                yarn npm audit --all --recursive --severity high
+              fi ;;
+            bun) bun audit --audit-level=high ;;
+            pip)
+              if [ -f requirements.txt ]; then
+                pipx run pip-audit -r requirements.txt
+              else
+                echo "::error::No requirements.txt to audit. Add one, or change this step to audit your lock file."
+                exit 1
+              fi ;;
+            poetry)
+              poetry install --no-interaction --no-root
+              poetry run pip install --quiet pip-audit
+              poetry run pip-audit --skip-editable ;;
+            pipenv)
+              pipenv requirements > "$RUNNER_TEMP/requirements.txt"
+              pipx run pip-audit -r "$RUNNER_TEMP/requirements.txt" ;;
+            uv)
+              uv export --format requirements-txt --no-hashes > "$RUNNER_TEMP/requirements.txt"
+              pipx run pip-audit -r "$RUNNER_TEMP/requirements.txt" ;;
+            *)
+              echo "::error::ship-safely has no dependency audit for the package manager $SHIP_PM. Replace this step with your stack's audit command."
+              exit 1 ;;
+          esac
+{{#if github.public}}
+      - name: Code scanning (CodeQL) - set up
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - name: Code scanning (CodeQL) - analyse
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+{{/if}}
+{{#if github.private}}
+      - name: Code scanning (Semgrep)
+        env:
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # --config auto fetches the open-source rules from semgrep.dev and sends Semgrep usage metrics.
+          # Every severity fails the check. A pull request or a hotfix push fails only on findings it
+          # adds: the scan leaves out what the commit where it left the default branch already had.
+          # The weekly and hand runs scan everything.
+          if [ "$EVENT" = "pull_request" ] || [ "$EVENT" = "push" ]; then
+            if ! base="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)"; then
+              echo "::error::Could not find where this branch left $DEFAULT_BRANCH, so the scan cannot tell new findings from old ones."
+              exit 1
+            fi
+            pipx run --spec "semgrep>=1,<2" semgrep scan --config auto --error --baseline-commit "$base"
+          else
+            pipx run --spec "semgrep>=1,<2" semgrep scan --config auto --error
+          fi
+{{/if}}

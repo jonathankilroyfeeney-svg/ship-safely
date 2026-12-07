@@ -1,0 +1,606 @@
+# rollback: puts an earlier release back on production when production is broken. Start it by
+# hand (Actions tab, "Run workflow"), or Claude starts it after you said yes. No tests run first:
+# the release being put back already passed them. Then fix forward with a new pull request.
+#   tag        the release to put back. Empty = the release before the one that is live now.
+#   flag       feature-flag apps: also switch ROLLOUT_<FLAG> off (set it to 0).
+#   flag_only  with flag and sha: only switch the flag off on the code that is live now
+#              (sha = that commit). No other code is deployed and no release is marked.
+#              Some hosts redeploy the checked-out commit when an env value changes, so sha
+#              must pass the release gate (release-gate.mjs --mode single, from the default
+#              branch), exactly like a production deploy; otherwise it is refused.
+#              Without the gate script the step fails closed.
+# It only runs on the default branch (every job checks that first), so this file and the gate
+# are always the reviewed ones. Every job also refuses a re-run (start a fresh run instead):
+# a re-run would reuse the first attempt's pick and the old commit of the default branch.
+# A release is a release tag (vX.Y.Z, or vYYYY.MM.DD with the date style) with no rolled-back/<tag>
+# marker whose GitHub Release was published by a successful deploy-production run (of a commit on
+# the default branch) for exactly that tag and commit. A tag alone proves nothing: any workflow run
+# can create one.
+# Only a release can be put back. What is "live now" is the newest release.
+# A canary that has not reached 100% has no tag yet, so while one is running, pass tag (to put a
+# release back) or flag (to switch the flag off).
+# After a successful rollback, the mark job tags every release newer than the one put back
+# with rolled-back/<tag>, so deploy-production and the next rollback skip them.
+#   pick      works out what goes back, with no production secrets.
+#   build     builds it with no secrets and hands the files on. (Hosts whose rollback command
+#             must build the project itself with the token build in the rollback job instead.)
+#   rollback  the only job with the production secrets: it runs the host CLI on those files.
+#   mark      tags the releases that were replaced.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to put back, for example v1.3.0. Empty = the release before the one live now."
+        required: false
+        type: string
+      canary_id:
+        description: "Vercel only, while a canary is still running: the canary deployment URL. Otherwise leave empty."
+        required: false
+        type: string
+      flag:
+        description: "Feature-flag apps only. The flag name, without ROLLOUT_; it is set to 0."
+        required: false
+        type: string
+      flag_only:
+        description: "Only switch the flag off (needs flag and sha); no code is redeployed."
+        required: false
+        type: boolean
+        default: false
+      sha:
+        description: "flag_only: the full commit SHA production runs now (the canary's commit)."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Works out what to put back. It reads the repository only, so it holds no production secrets.
+  pick:
+    name: pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # The release list reads the deploy-production runs that published each Release; the
+      # release gate (flag_only) also finds the staging deploy of the commit.
+      actions: read
+      # The release gate (flag_only) reads the pull request, its checks and statuses.
+      pull-requests: read
+      # Reading who added the staging-verified label (PR issue events).
+      issues: read
+      checks: read
+      statuses: read
+    outputs:
+      mode: ${{ steps.pick.outputs.mode }}
+      tag: ${{ steps.pick.outputs.tag }}
+      ref: ${{ steps.pick.outputs.ref }}
+      sha: ${{ steps.pick.outputs.sha }}
+      replaced: ${{ steps.pick.outputs.replaced }}
+      flag_name: ${{ steps.pick.outputs.flag_name }}
+      fallback_tag: ${{ steps.pick.outputs.fallback_tag }}
+    steps:
+      - name: Only the default branch can roll back, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the release gate it runs must come from the default branch: a run
+          # started on any other branch would use that branch's copy of them.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the pick job's choice) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and rollback runs are never re-run: a re-run reuses the pick job's earlier choice and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run rollback.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Pick what to put back
+        id: pick
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FLAG: ${{ inputs.flag }}
+          INPUT_FLAG_ONLY: ${{ inputs.flag_only }}
+          INPUT_SHA: ${{ inputs.sha }}
+          TAG_STYLE: "{{release.tagStyle}}"
+          CANARY_METHOD: "{{recipe.canaryMethod}}"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # Every value written to GITHUB_OUTPUT is checked whole: a line break would add an output.
+          put() {
+            case "$2" in *$'\n'*|*$'\r'*) fail "refusing to write a line break into the $1 output" ;; esac
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+          # Releases, oldest first. Any workflow run can create a tag and a GitHub Release, so
+          # neither proves anything alone: release-gate.mjs --list-releases keeps a release-shaped
+          # tag with a published Release and no rolled-back/<tag> marker only if its Release was
+          # published by a successful deploy-production run of a commit on the default branch for
+          # exactly that tag and commit. It logs every tag it leaves out and why.
+          if [ "$TAG_STYLE" = "date" ]; then
+            release_re='^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[0-9]+)?$'
+          else
+            release_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          fi
+          trusted="$(node .github/ship-safely/release-gate.mjs --list-releases --tag-style "$TAG_STYLE" --default-branch "$DEFAULT_BRANCH")" || fail "could not work out which tags are releases"
+          releases=()
+          release_shas=()
+          while read -r t s; do
+            if [ -n "$t" ]; then releases+=("$t"); release_shas+=("$s"); fi
+          done <<< "$trusted"
+          is_release() { local r; for r in "${releases[@]}"; do [ "$r" = "$1" ] && return 0; done; return 1; }
+          sha_of() { local i; for i in "${!releases[@]}"; do [ "${releases[$i]}" = "$1" ] && { echo "${release_shas[$i]}"; return 0; }; done; return 1; }
+
+          # The flag to switch off, if any.
+          flag_name=""
+          if [ -n "$INPUT_FLAG" ]; then
+            [ "$CANARY_METHOD" = "flag" ] || fail "flag was given, but this app's canary is not a feature flag (canary method: $CANARY_METHOD)"
+            if ! [[ "$INPUT_FLAG" =~ ^[A-Za-z0-9_-]+$ ]]; then fail "flag may hold letters, digits, - and _ only, got: $INPUT_FLAG"; fi
+            flag_name="ROLLOUT_$(printf '%s' "$INPUT_FLAG" | sed -E 's/([a-z0-9])([A-Z])/\1_\2/g; s/[^A-Za-z0-9]+/_/g' | tr '[:lower:]' '[:upper:]')"
+          fi
+
+          # flag_only: the release to put back if production is still unhealthy with the flag off
+          # (the live release, or the one before it when sha is the live release itself).
+          fallback=""
+          if [ "$INPUT_FLAG_ONLY" = "true" ]; then
+            # Switch the flag off on the code that is live now; nothing else changes.
+            [ -n "$flag_name" ] || fail "flag_only needs the flag input"
+            if ! [[ "$INPUT_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then fail "flag_only needs sha: the commit production runs now, got: '$INPUT_SHA'"; fi
+            sha="$(git rev-parse --verify --quiet "$INPUT_SHA^{commit}")" || fail "commit $INPUT_SHA is not in this repository"
+            # Some hosts redeploy the checked-out commit when an env value changes, so this commit
+            # must be one that may run in production: the live release itself, or a commit that
+            # passes the release gate (a canary in progress). The gate comes from the default
+            # branch (this run); without it the step fails closed.
+            last_good=""
+            if [ "${#releases[@]}" -gt 0 ]; then last_good="${releases[$((${#releases[@]} - 1))]}"; fi
+            if [ -n "$last_good" ] && [ "$(sha_of "$last_good")" = "$sha" ]; then
+              echo "$sha is the live release $last_good."
+              if [ "${#releases[@]}" -ge 2 ]; then fallback="${releases[$((${#releases[@]} - 2))]}"; fi
+            else
+              fallback="$last_good"
+              gate=".github/ship-safely/release-gate.mjs"
+              [ -f "$gate" ] || fail "flag_only refused: the release gate ($gate) is missing, so $sha cannot be checked"
+              if [ -n "$last_good" ]; then
+                node "$gate" --sha "$sha" --mode single --last-tag "$last_good" || fail "flag_only refused: $sha is not the live release and did not pass the release gate"
+              else
+                node "$gate" --sha "$sha" --mode single || fail "flag_only refused: $sha is not the live release and did not pass the release gate"
+              fi
+            fi
+            mode=flag-only
+            tag=""
+            ref="$sha"
+            replaced=""
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              tag="$INPUT_TAG"
+              if ! [[ "$tag" =~ $release_re ]]; then fail "tag must be a release tag like the ones deploy-production creates, got: $tag"; fi
+              git rev-parse -q --verify "refs/tags/$tag" > /dev/null || fail "there is no tag $tag"
+              is_release "$tag" || fail "$tag is not a release production can trust (the line above says why); refusing to deploy it"
+            else
+              # The newest unmarked release is live now; the one before it is the target.
+              if [ "${#releases[@]}" -lt 2 ]; then
+                fail "there is no earlier release to go back to; give a tag, or fix forward with a new pull request"
+              fi
+              tag="${releases[$((${#releases[@]} - 2))]}"
+            fi
+            sha="$(sha_of "$tag")"
+            mode=release
+            ref="$tag"
+            # Every release newer than the target is replaced; the mark job marks them. Each one
+            # goes as tag=commit, resolved here, so the marker lands on the commit that was live.
+            replaced=""
+            found=false
+            for t in "${releases[@]}"; do
+              if [ "$found" = true ]; then replaced="$replaced $t=$(sha_of "$t")"; fi
+              if [ "$t" = "$tag" ]; then found=true; fi
+            done
+            replaced="${replaced# }"
+          fi
+
+          put mode "$mode"
+          put tag "$tag"
+          put ref "$ref"
+          put sha "$sha"
+          put replaced "$replaced"
+          put flag_name "$flag_name"
+          put fallback_tag "$fallback"
+          if [ "$mode" = "flag-only" ]; then
+            echo "Switching $flag_name off on $sha; no code is redeployed."
+          else
+            echo "Putting back $tag ($sha)${flag_name:+ and switching $flag_name off}. Replaced: ${replaced:-none}."
+          fi
+{{#if when.prebuilt}}
+  # Builds what goes back with no secrets, and hands the files to the rollback job.
+  build:
+    name: build
+    needs: pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Only the default branch can roll back, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the release gate it runs must come from the default branch: a run
+          # started on any other branch would use that branch's copy of them.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the pick job's choice) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and rollback runs are never re-run: a re-run reuses the pick job's earlier choice and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run rollback.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out what to put back
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The verified commit, not the tag name: a tag moved after the checks cannot swap in
+          # other code.
+          ref: ${{ needs.pick.outputs.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+      - name: Build
+        run: |
+          {{run.build}}
+      - name: Pack the build
+        run: |
+          # The whole folder without the git history, as one file so modes and symlinks survive.
+          tar --exclude=./.git -czf "$RUNNER_TEMP/rollback.tgz" .
+      - name: Hand the build to the rollback job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rollback
+          path: ${{ runner.temp }}/rollback.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+{{/if}}
+  rollback:
+    name: rollback
+    needs:
+      - pick
+{{#if when.prebuilt}}
+      - build
+{{/if}}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # A rollback changes production, so it runs in the production environment: its secrets,
+    # and its required reviewer when your GitHub plan allows one.
+    environment: production
+    permissions:
+      contents: read
+{{#if when.packages}}
+      packages: read
+{{/if}}
+    outputs:
+      replaced: ${{ needs.pick.outputs.replaced }}
+      # true only when the release was put back (and, on web apps, passed its health check), even
+      # if switching the flag off failed: the mark job then still marks what was replaced.
+      restored: ${{ steps.restored.outputs.restored }}
+    env:
+      MODE: ${{ needs.pick.outputs.mode }}
+      TAG: ${{ needs.pick.outputs.tag }}
+      SHA: ${{ needs.pick.outputs.sha }}
+      FLAG_NAME: ${{ needs.pick.outputs.flag_name }}
+      REPLACED: ${{ needs.pick.outputs.replaced }}
+      FALLBACK_TAG: ${{ needs.pick.outputs.fallback_tag }}
+    steps:
+      - name: Only the default branch can roll back, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the release gate it runs must come from the default branch: a run
+          # started on any other branch would use that branch's copy of them.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the pick job's choice) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and rollback runs are never re-run: a re-run reuses the pick job's earlier choice and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run rollback.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out the ship-safely scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The health check uses the scripts of this run's default-branch commit, never the old
+          # release's copy (which may lack them).
+          ref: ${{ github.sha }}
+          path: trusted
+          sparse-checkout: .github/ship-safely
+          persist-credentials: false
+{{#if when.prebuilt}}
+      - name: Get the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rollback
+          path: ${{ runner.temp }}/rollback-build
+      - name: Unpack the build
+        run: |
+          # The build ran project code. Refuse a symlink that leads out of the build's folder: the
+          # host commands would follow it to files on the runner.
+          mkdir rollback
+          tar -xzf "$RUNNER_TEMP/rollback-build/rollback.tgz" -C rollback
+          root="$(cd rollback && pwd -P)"
+          bad=""
+          while IFS= read -r -d '' link; do
+            target="$(realpath -m -- "$link")"
+            case "$target" in "$root"|"$root"/*) ;; *) bad="$bad ${link#rollback/}" ;; esac
+          done < <(find rollback -type l -print0)
+          if [ -n "$bad" ]; then echo "::error::the build holds symlinks that point outside it:$bad"; exit 1; fi
+          echo "Unpacked the build of $SHA."
+{{/if}}
+{{#if when.buildsInDeploy}}
+      - name: Check out what to put back
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The verified commit, not the tag name: a tag moved after the checks cannot swap in
+          # other code.
+          ref: ${{ needs.pick.outputs.sha }}
+          path: rollback
+          persist-credentials: false
+{{/if}}
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+{{#if when.buildsInDeploy}}
+      # This host's rollback command builds the project with the token present (see the host's
+      # notes), so the install and build run here, in the job that holds the production secrets.
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        working-directory: rollback
+        run: |
+          {{commands.install}}
+      - name: Build
+        working-directory: rollback
+        run: |
+          {{run.build}}
+{{/if}}
+      - name: Find the Compose file
+        working-directory: rollback
+        run: |
+          # docker-vps reads SHIP_COMPOSE_FILE; other hosts ignore it.
+          for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+            if [ -f "$f" ]; then echo "SHIP_COMPOSE_FILE=$f" >> "$GITHUB_ENV"; break; fi
+          done
+      - name: Install the host CLI
+        id: cli
+        # Outside the project folder, so no project setting (an .npmrc, say) changes the install.
+        working-directory: ${{ runner.temp }}
+        run: |
+          {{run.cliInstall}}
+{{#if when.canaryFlag}}
+      - name: Switch the flag off
+        id: flag-off
+        if: needs.pick.outputs.flag_name != ''
+        working-directory: rollback
+        env:
+          SHIP_ROLLBACK: flag
+          DEPLOY_SHA: ${{ needs.pick.outputs.sha }}
+          {{recipe.secretsEnvProduction}}
+        run: |
+          export NAME="$FLAG_NAME" VALUE=0
+          {{commands.setEnv}}
+{{/if}}
+      # Runs whether or not switching the flag off worked (every step before the flag step
+      # succeeded when the CLI step did): the release going back matters most. The summary
+      # reports the two outcomes separately, and the job fails if either failed.
+      - name: Put the release back
+        id: rollback
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' && needs.pick.outputs.mode == 'release' }}
+        working-directory: rollback
+        env:
+          ROLLBACK_REF: ${{ needs.pick.outputs.tag }}
+          ROLLBACK_SHA: ${{ needs.pick.outputs.sha }}
+          CANARY_DEPLOYMENT: ${{ inputs.canary_id }}
+          {{recipe.secretsEnvProduction}}
+        run: |
+          {{commands.rollback}}
+{{#if when.web}}
+      - name: Health check after the rollback
+        id: health
+        # After the release went back, or after a flag_only switch-off that worked (in flag_only
+        # mode the flag step is the only one that can have failed by then, so job.status says).
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' && (steps.rollback.outcome == 'success' || (needs.pick.outputs.mode == 'flag-only' && job.status == 'success')) }}
+        run: |
+          # The commit put back (flag_only: the commit production runs, given as sha).
+          node trusted/.github/ship-safely/synthetic-check.mjs "{{urls.production}}" "{{urls.healthPath}}" --attempts 5 --expect-commit "$SHA"
+{{/if}}
+      - name: Note that the release is back
+        id: restored
+        if: ${{ !cancelled() && steps.rollback.outcome == 'success'{{#if when.web}} && steps.health.outcome == 'success'{{/if}} }}
+        run: |
+          echo "restored=true" >> "$GITHUB_OUTPUT"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          OUTCOME: ${{ job.status }}
+          PUT_BACK: ${{ steps.rollback.outcome }}
+          # true only when the release was put back and (web apps) passed its health check.
+          RESTORED: ${{ steps.restored.outputs.restored }}
+          FLAG: ${{ inputs.flag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+{{#if when.canaryFlag}}
+          FLAG_OFF: ${{ steps.flag-off.outcome }}
+{{/if}}
+{{#if when.web}}
+          HEALTH: ${{ steps.health.outcome }}
+{{/if}}
+        run: |
+          {
+            if [ "$MODE" = "flag-only" ]; then
+              echo "## Rollback: switch $FLAG_NAME off on $SHA"
+            else
+              echo "## Rollback to $TAG"
+            fi
+            echo ""
+            echo "- Result: $OUTCOME"
+            # Each part is tried on its own, so each gets its own line.
+            if [ -n "$FLAG_NAME" ]; then echo "- Switching $FLAG_NAME off: ${FLAG_OFF:-did not run}."; fi
+            if [ "$MODE" = "release" ]; then echo "- Putting $TAG back: ${PUT_BACK:-did not run}."; fi
+            if [ "$MODE" = "release" ] && [ "${RESTORED:-}" != "true" ]; then
+              # Not confirmed back and healthy: nothing is marked, and flag_only on $SHA would be
+              # refused (it is not the live release), so only a full rollback helps.
+              echo "- **The rollback did not finish:** $TAG is not confirmed back and healthy, so nothing was marked and production may still be broken. Read the log of the first failed step, then run rollback.yml again with tag=$TAG${FLAG:+ and flag=$FLAG}, or restore an earlier deploy by hand in the host's dashboard."
+            elif [ "$MODE" = "release" ] && [ -n "$FLAG_NAME" ] && [ "${FLAG_OFF:-}" = "failure" ]; then
+              echo "- $TAG is back and healthy, but $FLAG_NAME is still on. Switch it off on the live release: \`gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f flag_only=true -f flag=$FLAG -f sha=$SHA\`."
+            fi
+            if [ "$MODE" = "flag-only" ] && [ "${FLAG_OFF:-}" != "success" ]; then
+              # flag_only deploys no code, so production is as it was: the flag is still on.
+              echo "- **$FLAG_NAME was not switched off** (the flag step: ${FLAG_OFF:-did not run}). No code was deployed, so production still runs $SHA with the flag on. Read the log of the first failed step (an expired host token is common), then run the same command again: \`gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f flag_only=true -f flag=$FLAG -f sha=$SHA\`."
+            fi
+            if [ "$MODE" = "flag-only" ] && [ "${FLAG_OFF:-}" = "success" ] && [ "${HEALTH:-}" = "failure" ]; then
+              echo "- **$FLAG_NAME is off, but the health check after it failed:** production runs $SHA with the flag off and did not answer as expected. Check the app first; the health check's log says what it saw."
+              if [ -n "$FALLBACK_TAG" ]; then
+                echo "- If it is still broken, put back the release $FALLBACK_TAG: \`gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f tag=$FALLBACK_TAG\`. Any release newer than $FALLBACK_TAG is then marked rolled back."
+              else
+                echo "- If it is still broken, there is no earlier release to put back: fix forward with a new pull request, or undo the deploy in the host's dashboard."
+              fi
+            fi
+            if [ -n "$REPLACED" ]; then echo "- Marked as rolled back once the release is back and healthy: $(printf '%s' "$REPLACED" | sed -E 's/=[0-9a-f]{40}//g')"; fi
+            echo "- Next: fix forward with a new pull request; it goes through staging as usual."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mark:
+    name: mark
+    needs: rollback
+    # Only after the rollback put an older release back (and it passed its health check), even
+    # when switching a flag off failed in the same run.
+    if: ${{ !cancelled() && needs.rollback.outputs.restored == 'true' && needs.rollback.outputs.replaced != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Only the default branch can roll back, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the release gate it runs must come from the default branch: a run
+          # started on any other branch would use that branch's copy of them.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the pick job's choice) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and rollback runs are never re-run: a re-run reuses the pick job's earlier choice and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run rollback.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Mark the replaced releases as rolled back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPLACED: ${{ needs.rollback.outputs.replaced }}
+        run: |
+          # A rolled-back/<tag> tag on the same commit tells deploy-production and the next
+          # rollback that <tag> is no longer live and is never put back by default.
+          # Each entry is tag=commit, resolved by the rollback job from the tag itself.
+          for pair in $REPLACED; do
+            if ! [[ "$pair" =~ ^(v[0-9][0-9A-Za-z.-]*)=([0-9a-f]{40})$ ]]; then echo "::error::unexpected entry: $pair"; exit 1; fi
+            t="${BASH_REMATCH[1]}"
+            sha="${BASH_REMATCH[2]}"
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/rolled-back/$t" > /dev/null 2>&1; then
+              echo "$t is already marked."
+              continue
+            fi
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/rolled-back/$t" -f sha="$sha" > /dev/null
+            echo "Marked $t as rolled back (tag rolled-back/$t)."
+          done

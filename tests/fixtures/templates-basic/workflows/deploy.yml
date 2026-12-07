@@ -1,0 +1,7 @@
+name: {{app.name}}
+jobs:
+  run:
+    steps:
+      - run: |
+          {{commands.deployStaging}}
+      - run: echo ${{ github.sha }} ${{secrets.TOKEN}}

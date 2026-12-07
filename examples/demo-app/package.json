@@ -1,0 +1,17 @@
+{
+  "name": "ship-safely-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A tiny Netlify app used to try ship-safely end to end.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "node --check src/health.mjs && node --check src/build-info.mjs && node --check netlify/functions/health.mjs && node --check scripts/build.mjs && node --check scripts/serve.mjs",
+    "pretest": "node -e \"require('fs').mkdirSync('reports/junit',{recursive:true})\"",
+    "test": "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/junit/unit.xml",
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/serve.mjs"
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "id": "cloudflare",
+  "displayName": "Cloudflare Workers",
+  "detectFiles": [
+    "wrangler.toml",
+    "wrangler.json",
+    "wrangler.jsonc"
+  ],
+  "cliInstall": "npm i -g --ignore-scripts wrangler@4.171.0",
+  "buildsInDeploy": true,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "wrangler deploy --env staging",
+    "deployProduction": "wrangler versions upload --env production --tag \"$DEPLOY_SHA\" --message \"release $DEPLOY_SHA\" && wrangler versions deploy --env production --version-tag \"$DEPLOY_SHA@100%\" --message \"release $DEPLOY_SHA\" --yes",
+    "rollback": "wrangler versions deploy --env production --version-tag \"$ROLLBACK_SHA@100%\" --message \"rollback to $ROLLBACK_REF\" --yes || { wrangler versions upload --env production --tag \"$ROLLBACK_SHA\" --message \"rollback to $ROLLBACK_REF\" && wrangler versions deploy --env production --version-tag \"$ROLLBACK_SHA@100%\" --message \"rollback to $ROLLBACK_REF\" --yes; }",
+    "canary": "if [ \"$STEP_INDEX\" = \"0\" ]; then wrangler versions upload --env production --tag \"$DEPLOY_SHA\" --message \"canary $DEPLOY_SHA\"; fi\nif [ \"$PERCENT\" = \"100\" ]; then\n  wrangler versions deploy --env production --version-tag \"$DEPLOY_SHA@100%\" --message \"canary 100% $DEPLOY_SHA\" --yes\nelse\n  wrangler versions deploy --env production --version-tag \"$DEPLOY_SHA@${PERCENT}%\" \"$PREVIOUS_SHA@$((100 - PERCENT))%\" --message \"canary ${PERCENT}% $DEPLOY_SHA\" --yes\nfi",
+    "setEnv": "printf \"%s\" \"$VALUE\" | wrangler secret put \"$NAME\" --env production"
+  },
+  "secrets": [
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID"
+  ],
+  "canary": {
+    "method": "native",
+    "planRequired": null,
+    "howTo": "Cloudflare gradual deployments: wrangler splits traffic between the new and previous Worker version by percentage (5, 25, 100). The docs list no plan restriction. Each release is uploaded with a tag equal to its commit so versions can be addressed by tag."
+  },
+  "autoDeploy": {
+    "howToDisable": "Cloudflare Workers: Workers & Pages, pick the Worker, Settings, Builds, then Disconnect (or keep Builds but change its deploy command to \"npx wrangler versions upload\" so builds are saved without going live). Cloudflare Pages: project, Settings, Build, Branch control, turn off \"Enable automatic production branch deployments\". Then push a harmless commit to main and confirm nothing new went live."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://developers.cloudflare.com/workers/wrangler/commands/workers/",
+    "https://developers.cloudflare.com/workers/configuration/versions-and-deployments/gradual-deployments/",
+    "https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/",
+    "https://developers.cloudflare.com/workers/wrangler/environments/",
+    "https://developers.cloudflare.com/workers/wrangler/system-environment-variables/",
+    "https://developers.cloudflare.com/workers/ci-cd/builds/",
+    "https://developers.cloudflare.com/pages/configuration/git-integration/"
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "id": "netlify",
+  "displayName": "Netlify",
+  "detectFiles": [
+    "netlify.toml"
+  ],
+  "cliInstall": "npm i -g --ignore-scripts netlify-cli@27.23.0",
+  "buildsInDeploy": false,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "netlify deploy --prod --no-build --site \"$NETLIFY_SITE_ID_STAGING\" --message \"staging $DEPLOY_SHA\"",
+    "deployProduction": "netlify deploy --prod --no-build --site \"$NETLIFY_SITE_ID_PRODUCTION\" --message \"release $DEPLOY_SHA\"",
+    "rollback": "netlify deploy --prod --no-build --site \"$NETLIFY_SITE_ID_PRODUCTION\" --message \"rollback to $ROLLBACK_REF\"",
+    "canary": null,
+    "setEnv": "netlify env:set \"$NAME\" \"$VALUE\" --context production --site \"$NETLIFY_SITE_ID_PRODUCTION\" --force && netlify deploy --prod --no-build --site \"$NETLIFY_SITE_ID_PRODUCTION\" --message \"set $NAME for release $DEPLOY_SHA\""
+  },
+  "secrets": [
+    "NETLIFY_AUTH_TOKEN",
+    "NETLIFY_SITE_ID_STAGING",
+    "NETLIFY_SITE_ID_PRODUCTION"
+  ],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "Netlify Split Testing only splits traffic between Git branch deploys, so it cannot be used when GitHub Actions deploys with the CLI. The canary is a feature flag: the change ships switched off and ROLLOUT_<FLAG> is raised 5, 25, 100 with commands.setEnv. The deploy job uploads the files the build job built (netlify deploy --no-build), so the app must read ROLLOUT_<FLAG> at run time (in a Netlify Function or Edge Function), not bake it in at build time."
+  },
+  "autoDeploy": {
+    "howToDisable": "Netlify: open your PRODUCTION site, then Deploys, then click \"Lock to stop auto publishing\". Keep the repository connected so Deploy Previews on pull requests still work. After locking, push a harmless commit to main and confirm no new production deploy appears (not yet proven on a live account: confirm the CLI \"--prod\" deploy still publishes while the site is locked; if it does not, unlink the repository for that site instead)."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": true,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://docs.netlify.com/cli/get-started/",
+    "https://cli.netlify.com/commands/deploy/",
+    "https://docs.netlify.com/deploy/manage-deploys/manage-deploys-overview/",
+    "https://docs.netlify.com/deploy/create-deploys/",
+    "https://docs.netlify.com/site-deploys/split-testing/",
+    "https://cli.netlify.com/commands/env/"
+  ]
+}

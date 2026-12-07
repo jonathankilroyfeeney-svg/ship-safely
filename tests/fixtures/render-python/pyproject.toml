@@ -1,0 +1,4 @@
+[tool.poetry]
+name = "example-app"
+
+[tool.pytest.ini_options]

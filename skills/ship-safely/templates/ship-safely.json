@@ -1,0 +1,46 @@
+{
+  "_comments": {
+    "version": "Config format version. Always 1.",
+    "app": "name is shown in release notes and becomes part of folder and project names, so it is lowercase letters, digits, - and _ only (my-shop); kind is web | server | mobile-ota | mobile-store.",
+    "host": "Which recipe deploys the app: vercel, netlify, cloudflare, fly, railway, render, docker-vps, expo-eas or generic. null = the generic recipe, whose deploy commands you fill in yourself.",
+    "packageManager": "npm | pnpm | yarn | bun | pip | poetry | pipenv | uv. Filled in during setup from what is in the repo. The workflows use it: it decides which tools are set up on the runner and which dependency audit the security check runs, so keep it matching the lockfile.",
+    "commands": "Shell commands the checks and deploys run. A null deployStaging, deployProduction or rollback falls back to the host recipe; anything still missing shows as a __FILL_ME__ marker and setup stops until it is filled. test must write a JUnit report under reports/junit/. start serves the built app on the port in $PORT (default 3000): pull request checks (qa, stress) always test the app started on the runner, never a deployed preview. deployStaging and deployProduction are only ever run after your explicit yes.",
+    "urls": "staging and production base URLs; healthPath is requested after each deploy and canary step.",
+    "canary": "method is native | flag | ota | none (null = the host recipe default). steps are traffic percentages, strictly increasing, ending at 100. timed is reserved and not used in this version: keep it false; ship-safely always asks before each step.",
+    "risk": "Glob lists. A changed file matching highPaths marks the PR high risk (full canary, extra checks); mediumPaths marks it medium.",
+    "stress": "Load test against the app started on the runner (pull requests) or staging, never production. enabled is true or false (never null). Defaults: 10 virtual users, 1 minute, p95 under 800 ms, error rate under 1% (0.01).",
+    "verification": "Who checks the change works on staging: ask | claude | developer.",
+    "release": "batching false = one change per release. tagStyle is semver | date.",
+    "github": "visibility, plan (free | pro | team | enterprise) and enforcement (protection | gate). Filled in during setup from the apply-protection dry run; null visibility is treated as private.",
+    "secrets": "Names only, never values. Secrets you must add in your host or GitHub settings yourself.",
+    "gaps": "Things ship-safely could not set up or check, kept as a to-do list.",
+    "_comments": "This object is ignored by the loader. Any other unknown key is rejected."
+  },
+  "version": 1,
+  "app": { "name": "example-app", "kind": "web" },
+  "host": null,
+  "packageManager": "npm",
+  "commands": {
+    "install": "npm ci",
+    "lint": "npm run lint",
+    "typecheck": null,
+    "test": "npm test",
+    "build": "npm run build",
+    "start": "npm run start",
+    "deployStaging": null,
+    "deployProduction": null,
+    "rollback": null
+  },
+  "urls": { "staging": null, "production": null, "healthPath": "/" },
+  "canary": { "method": null, "steps": [5, 25, 100], "timed": false },
+  "risk": {
+    "highPaths": ["**/migrations/**", "**/auth/**", "**/payments/**", "**/*.env*", ".github/**", "**/supabase/**"],
+    "mediumPaths": ["**/api/**", "**/routes/**"]
+  },
+  "stress": { "enabled": true, "vus": 10, "duration": "1m", "p95Ms": 800, "maxErrorRate": 0.01 },
+  "verification": "ask",
+  "release": { "batching": false, "tagStyle": "semver" },
+  "github": { "visibility": null, "plan": null, "enforcement": null },
+  "secrets": [],
+  "gaps": []
+}

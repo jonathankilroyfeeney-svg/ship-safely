@@ -1,0 +1,45 @@
+{
+  "id": "fly",
+  "displayName": "Fly.io",
+  "detectFiles": [
+    "fly.toml"
+  ],
+  "cliInstall": "curl -L https://fly.io/install.sh | sh -s -- v0.5.27 && echo \"$HOME/.fly/bin\" >> \"$GITHUB_PATH\"",
+  "buildsInDeploy": false,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": "flyctl deploy --app \"$FLY_APP_STAGING\" --remote-only --yes",
+    "deployProduction": "flyctl deploy --app \"$FLY_APP_PRODUCTION\" --remote-only --strategy canary --yes",
+    "rollback": "flyctl deploy --app \"$FLY_APP_PRODUCTION\" --remote-only --yes",
+    "canary": null,
+    "setEnv": "printf \"%s\" \"$VALUE\" | flyctl secrets set \"$NAME=-\" --app \"$FLY_APP_PRODUCTION\""
+  },
+  "secrets": [
+    "FLY_API_TOKEN",
+    "FLY_APP_STAGING",
+    "FLY_APP_PRODUCTION"
+  ],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "Fly has no traffic-percentage canary. \"fly deploy --strategy canary\" boots ONE new machine, checks it is healthy, then replaces the rest; that is a health gate, not a 5/25/100 rollout, and there is no pause or approval between steps. The skill therefore uses the feature-flag canary and still uses \"--strategy canary\" as a safety check on the full deploy."
+  },
+  "autoDeploy": {
+    "howToDisable": "Fly.io does not deploy from Git by itself. Only a GitHub Actions workflow does (for example .github/workflows/fly-deploy.yml, created by \"fly launch\" unless it was run with --no-github-workflow). Delete or disable that workflow file so only the ship-safely workflows deploy."
+  },
+  "appKinds": [
+    "web",
+    "server"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": [
+    "https://fly.io/docs/flyctl/deploy/",
+    "https://fly.io/docs/launch/deploy/",
+    "https://fly.io/docs/launch/continuous-deployment-with-github-actions/",
+    "https://fly.io/docs/flyctl/secrets-set/",
+    "https://fly.io/docs/flyctl/install/",
+    "https://fly.io/docs/flyctl/launch/",
+    "https://fly.io/docs/blueprints/review-apps-guide/"
+  ]
+}

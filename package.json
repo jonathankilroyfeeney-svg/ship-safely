@@ -1,0 +1,18 @@
+{
+  "name": "ship-safely",
+  "version": "0.1.0",
+  "description": "A Claude Code skill that guides safe releases: PR, CI, canary, rollback.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check:personal": "node tools/check-personal.mjs"
+  },
+  "devDependencies": {
+    "yaml": "^2.9.1"
+  }
+}

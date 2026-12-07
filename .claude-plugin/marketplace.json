@@ -1,0 +1,14 @@
+{
+  "name": "ship-safely",
+  "description": "The ship-safely release skill for Claude Code.",
+  "owner": {
+    "name": "ship-safely contributors"
+  },
+  "plugins": [
+    {
+      "name": "ship-safely",
+      "source": "./",
+      "description": "Guides safe releases for vibe-coded apps: PR, CI, canary rollout and rollback."
+    }
+  ]
+}

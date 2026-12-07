@@ -1,0 +1,33 @@
+{
+  "id": "generic",
+  "displayName": "Other host (you supply the commands)",
+  "detectFiles": [],
+  "cliInstall": null,
+  "buildsInDeploy": false,
+  "deploysFromGit": false,
+  "commands": {
+    "deployStaging": null,
+    "deployProduction": null,
+    "rollback": null,
+    "canary": null,
+    "setEnv": null
+  },
+  "secrets": [],
+  "canary": {
+    "method": "flag",
+    "planRequired": null,
+    "howTo": "Unknown host, so no native canary. The feature-flag canary works anywhere once you give the skill a way to set one production environment variable (commands.setEnv) and redeploy."
+  },
+  "autoDeploy": {
+    "howToDisable": "Look in your host's dashboard for the setting that deploys automatically when you push to GitHub (often called Auto-deploy, Continuous deployment, or Git integration) and turn it off for the production environment. Then push a harmless commit to main and confirm nothing new went live."
+  },
+  "appKinds": [
+    "web",
+    "server",
+    "mobile-ota",
+    "mobile-store"
+  ],
+  "testedLive": false,
+  "docsCheckedOn": "2026-12-05",
+  "sources": []
+}

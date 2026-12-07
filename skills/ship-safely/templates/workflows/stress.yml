@@ -1,0 +1,164 @@
+# stress: a small k6 load test (tests/load/smoke.js) on every pull request, against the app
+# started on the runner (commands.start), like qa. Nothing is deployed and no deploy secret is
+# used. It never runs against production: the job stops if the target is the production URL.
+# Limits from ship-safely.json: {{stress.vus}} virtual users for {{stress.duration}}, p95 under
+# {{stress.p95Ms}} ms, error rate under {{stress.maxErrorRate}}. Stress testing on: {{stress.enabled}}.
+# Switched off (a copy that never runs by itself) when stress.enabled is false or for mobile apps.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+{{#if when.stress}}
+name: stress
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  stress:
+    name: stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+      - name: Build
+        run: |
+          {{run.build}}
+      - name: Start the app on the runner
+        id: target
+        env:
+          PORT: "3000"
+        run: |
+          # Pull request checks never deploy: the app runs here, so this job needs no deploy secrets.
+          # commands.start in ship-safely.json must serve the built app on the port in PORT
+          # (default 3000, set above; change both together if your app needs another port).
+          ship_start() {
+            {{commands.start}}
+          }
+          ( ship_start ) > "$RUNNER_TEMP/app.log" 2>&1 &
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then echo "::error::PORT must be a number, got: $PORT"; exit 1; fi
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null "http://localhost:$PORT/"; then
+              echo "url=http://localhost:$PORT" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::the app did not answer on http://localhost:$PORT within 2 minutes. Its log follows."
+          cat "$RUNNER_TEMP/app.log"
+          exit 1
+      - name: refuse-production
+        env:
+          TARGET_URL: ${{ steps.target.outputs.url }}
+          PRODUCTION_URL: "{{urls.production}}"
+        run: |
+          # Stress tests only ever run against staging or the app started on the runner.
+          target="$(printf '%s' "$TARGET_URL" | tr '[:upper:]' '[:lower:]')"
+          target="${target%/}"
+          production="$(printf '%s' "$PRODUCTION_URL" | tr '[:upper:]' '[:lower:]')"
+          production="${production%/}"
+          if [ -z "$target" ]; then
+            echo "::error::Refusing to stress-test production or an unknown target: no target URL was found."
+            exit 1
+          fi
+          if [ "$target" = "$production" ]; then
+            echo "::error::Refusing to stress-test production ($TARGET_URL). Stress tests only run against staging or the app started on the runner."
+            exit 1
+          fi
+          echo "Stress target: $TARGET_URL"
+      - name: Check the load script exists
+        run: |
+          if [ ! -f tests/load/smoke.js ]; then
+            echo "::error::tests/load/smoke.js is missing (ship-safely's starter load test lives there)."
+            exit 1
+          fi
+      - name: Set up k6
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+      - name: Load test (k6)
+        uses: grafana/run-k6-action@54385d2a25c222a08b4a3aec6b653b8fb370a1ed # v1.6.0
+        with:
+          path: tests/load/smoke.js
+          disable-analytics: true
+          cloud-comment-on-pr: false
+        env:
+          BASE_URL: ${{ steps.target.outputs.url }}
+          HEALTH_PATH: "{{urls.healthPath}}"
+          PRODUCTION_URL: "{{urls.production}}"
+          STRESS_VUS: "{{stress.vus}}"
+          STRESS_DURATION: "{{stress.duration}}"
+          STRESS_P95_MS: "{{stress.p95Ms}}"
+          STRESS_MAX_ERROR_RATE: "{{stress.maxErrorRate}}"
+{{/if}}
+{{#if when.noStress}}
+name: stress
+
+# Switched off: stress.enabled is false in ship-safely.json, or this is a mobile app.
+# This workflow never runs by itself.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  not-used:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain
+        run: echo "stress is switched off for this app (see the comment at the top of this file)."
+{{/if}}

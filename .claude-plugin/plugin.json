@@ -1,0 +1,7 @@
+{
+  "name": "ship-safely",
+  "version": "0.1.0",
+  "description": "Guides safe releases for vibe-coded apps: PR, CI, canary rollout and rollback, with the user's explicit yes at every risky step.",
+  "license": "MIT",
+  "keywords": ["release", "ci", "canary", "rollback", "deploy"]
+}

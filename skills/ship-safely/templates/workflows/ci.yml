@@ -1,0 +1,107 @@
+# ci: install, lint, typecheck, build and unit tests on every pull request and hotfix push.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# The check fails when no tests ran: commands.test must write a JUnit XML report into
+# reports/junit/ (see RELEASING.md).
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+name: ci
+
+on:
+  pull_request:
+  # A hotfix branch is checked on every push too. For a hotfix the release gate counts only these
+  # runs, which test the exact commit that is released (and still run while its PR has a conflict).
+  push:
+    branches: ['hotfix/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+{{#if commands.lint}}
+      - name: Lint
+        run: |
+          {{commands.lint}}
+{{/if}}
+{{#if commands.typecheck}}
+      - name: Typecheck
+        run: |
+          {{commands.typecheck}}
+{{/if}}
+      - name: Unit tests
+        env:
+          # Where reports go. pytest, jest-junit and Playwright read these variables; other
+          # runners need a reporter flag in commands.test.
+          SHIP_SAFELY_JUNIT_DIR: reports/junit
+          PYTEST_ADDOPTS: --junitxml=reports/junit/pytest.xml
+          JEST_JUNIT_OUTPUT_DIR: reports/junit
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: reports/junit/playwright.xml
+        run: |
+          mkdir -p reports/junit
+          {{commands.test}}
+      - name: assert-tests-ran
+        if: ${{ !cancelled() }}
+        run: node .github/ship-safely/assert-tests-ran.mjs reports/junit
+{{#if commands.build}}
+      - name: Build
+        run: |
+          {{commands.build}}
+{{/if}}

@@ -1,0 +1,1143 @@
+# deploy-production: releases one signed-off commit to production. It only ever runs when a
+# person starts it (Actions tab, "Run workflow"), or when Claude starts it after you said yes.
+# It only runs on the default branch (every job checks that first), so this file and the release
+# gate are always the reviewed ones. Every job also refuses a re-run (start a fresh run instead):
+# a re-run would reuse the first attempt's plan and the old commit of the default branch.
+# single and batch release the default branch as it is when the run starts; a hotfix passes its
+# commit as hotfix_sha. baseline (once, at setup, started by a repository admin while the
+# repository has no release tag, Release or marker at all) deploys nothing: it tags the default
+# branch's head, which production already runs, as the first release, so later releases and
+# rollbacks have something to start from.
+#   gate     refuses unless the commit is the signed-off change (release-gate.mjs).
+#   deploy   full rollout, or one canary step; then a health check on production. If production
+#            started to change and then anything failed, the same job (already approved, in the
+#            production environment) puts the previous release back: for a feature-flag canary it
+#            switches the flag off, and if the first flag step failed it also puts the previous
+#            release back. There is no separate rollback job, so production credentials never
+#            leave the approved job.
+#   Releases undone by rollback.yml carry a rolled-back/<tag> marker tag and are never picked
+#   as "the last release" again.
+#   release  when the rollout reaches 100%: tags the commit and publishes a GitHub Release
+#            listing the pull requests in it.
+# Widening a canary is a new run with rollout=canary and the next percent; nothing widens by itself.
+# Written by ship-safely from ship-safely.json; change that file and re-run the setup rather
+# than editing this one by hand.
+# Every action, GitHub's own included, is pinned to the full commit SHA of a release, with its
+# version in a comment: a tag like @v4 can be moved, and code scanning blocks it. Dependabot
+# (.github/dependabot.yml) proposes updates.
+name: deploy-production
+# The run's title names the version and the commit it releases; the release job's name names the
+# tag. Together with the run id in the Release, they let the workflows trust a release tag.
+run-name: deploy-production ${{ inputs.version || 'auto' }} ${{ inputs.hotfix_sha || github.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      hotfix_sha:
+        description: "mode=hotfix only: the full commit SHA (40 lowercase characters) at the head of the hotfix pull request. Empty for single and batch, which release the default branch as it is now."
+        required: false
+        type: string
+      rollout:
+        description: "full = everyone at once. canary = one canary step (see percent)."
+        required: true
+        type: choice
+        options:
+          - full
+          - canary
+        default: full
+      percent:
+        description: "Canary only. This step's percentage, one of {{canary.steps}}. Empty = the first step."
+        required: false
+        type: string
+      mode:
+        description: "single = one change. batch = every change since the last release. hotfix = the hotfix commit in hotfix_sha. baseline = setup only: tag what production already runs, deploy nothing."
+        required: true
+        type: choice
+        options:
+          - single
+          - batch
+          - hotfix
+          - baseline
+        default: single
+      flag:
+        description: "Feature-flag canary only. The flag name, without ROLLOUT_ (the workflow sets ROLLOUT_<NAME>)."
+        required: false
+        type: string
+      version:
+        description: "Release tag to create, for example 1.4.0 (it must be above every existing release). Empty = worked out from the last tag."
+        required: false
+        type: string
+      canary_id:
+        description: "Later canary steps on Vercel or EAS: the canary deployment URL or update group id from the first step's summary."
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
+
+env:
+  SHIP_PM: "{{packageManager}}"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # Finding the staging deploy of the released commit.
+      actions: read
+      pull-requests: read
+      # Reading who added the staging-verified label (PR issue events).
+      issues: read
+      checks: read
+      statuses: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      last_tag: ${{ steps.plan.outputs.last_tag }}
+      previous_sha: ${{ steps.plan.outputs.previous_sha }}
+      next_tag: ${{ steps.plan.outputs.next_tag }}
+      percent: ${{ steps.plan.outputs.percent }}
+      step_index: ${{ steps.plan.outputs.step_index }}
+      next_percent: ${{ steps.plan.outputs.next_percent }}
+      final: ${{ steps.plan.outputs.final }}
+      flag_name: ${{ steps.plan.outputs.flag_name }}
+      rollback_kind: ${{ steps.plan.outputs.rollback_kind }}
+      rollback_ref: ${{ steps.plan.outputs.rollback_ref }}
+      rollback_sha: ${{ steps.plan.outputs.rollback_sha }}
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit this run started on, on the default branch: the gate and every script
+          # come from here. All branches and tags are fetched, so a hotfix commit can be found.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check-filled
+        run: |
+          # Stop while any value is still a fill-me marker (see RELEASING.md).
+          set +e
+          markers="$(grep -RnE '__FILL_ME__[A-Za-z]' .github/ RELEASING.md)"
+          set -e
+          if [ -n "$markers" ]; then
+            names="$(printf '%s\n' "$markers" | grep -oE '__FILL_ME__[A-Za-z][A-Za-z0-9_.]*__' | sort -u | tr '\n' ' ')"
+            echo "::error::ship-safely is not fully set up: ${names% }"
+            printf '%s\n' "$markers"
+            exit 1
+          fi
+          echo "Every ship-safely value is filled in."
+      - name: Plan the release
+        id: plan
+        env:
+          MODE: ${{ inputs.mode }}
+          INPUT_HOTFIX_SHA: ${{ inputs.hotfix_sha }}
+          ROLLOUT: ${{ inputs.rollout }}
+          INPUT_PERCENT: ${{ inputs.percent }}
+          INPUT_FLAG: ${{ inputs.flag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CANARY_ID: ${{ inputs.canary_id }}
+          CANARY_STEPS: "{{canary.steps}}"
+          CANARY_METHOD: "{{recipe.canaryMethod}}"
+          # true when the host's canary command needs the first step's canary (a later step
+          # without canary_id would start a second canary), or needs the previous release.
+          CANARY_NEEDS_ID: "{{when.canaryNeedsId}}"
+          CANARY_NEEDS_PREVIOUS: "{{when.canaryNeedsPrevious}}"
+          TAG_STYLE: "{{release.tagStyle}}"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # Every value written to GITHUB_OUTPUT is checked whole: a line break would add an output.
+          put() {
+            case "$2" in *$'\n'*|*$'\r'*) fail "refusing to write a line break into the $1 output" ;; esac
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+
+          # The exact commit to release: the default branch as this run started (single, batch), or
+          # the hotfix commit, which the gate checks is the head of an open hotfix/ pull request.
+          if [ "$MODE" = "hotfix" ]; then
+            if ! [[ "$INPUT_HOTFIX_SHA" =~ ^[0-9a-f]{40}$ ]]; then fail "mode=hotfix needs hotfix_sha: the full 40-character commit SHA (lowercase) at the head of the hotfix pull request, got: '$INPUT_HOTFIX_SHA'"; fi
+            sha="$(git rev-parse --verify --quiet "$INPUT_HOTFIX_SHA^{commit}")" || fail "commit $INPUT_HOTFIX_SHA is not in this repository"
+          else
+            [ -z "$INPUT_HOTFIX_SHA" ] || fail "hotfix_sha is only for mode=hotfix; $MODE releases the default branch as it is now"
+            sha="$(git rev-parse --verify --quiet "$GITHUB_SHA^{commit}")" || fail "commit $GITHUB_SHA is not in this repository"
+          fi
+
+          # The last release (what production runs now) and the tag this release gets. Any workflow
+          # run can create a tag and a GitHub Release, so neither proves anything alone:
+          # release-gate.mjs --list-releases keeps a release-shaped tag with a published Release and
+          # no rolled-back/<tag> marker only if its Release was published by a successful run of
+          # this workflow on the default branch, from a commit in its history, for exactly that tag
+          # and commit. It logs every tag it leaves out and why.
+          if [ "$TAG_STYLE" = "date" ]; then
+            release_re='^v[0-9]{4}\.[0-9]{2}\.[0-9]{2}(-[0-9]+)?$'
+            sort_tags() { sort -t- -k1,1 -k2,2n; }
+          else
+            release_re='^v[0-9]+\.[0-9]+\.[0-9]+$'
+            sort_tags() { sort -V; }
+          fi
+          trusted="$(node .github/ship-safely/release-gate.mjs --list-releases --tag-style "$TAG_STYLE" --default-branch "$DEFAULT_BRANCH")" || fail "could not work out which tags are releases"
+          last_tag=""
+          previous_sha=""
+          if [ -n "$trusted" ]; then read -r last_tag previous_sha <<< "$(printf '%s\n' "$trusted" | tail -n 1)"; fi
+          if [ "$MODE" = "baseline" ]; then
+            # Setup only: an admin checked that production runs this commit's app code. It skips
+            # the release gate, so it is refused while any release tag or marker exists, trusted
+            # or not (the baseline job checks the Releases and who started the run too). A refusal
+            # after tags or Releases were deleted is a reason to find out who deleted them.
+            vtags="$(git tag --list 'v[0-9]*' | tr '\n' ' ')"
+            [ -z "$vtags" ] || fail "baseline refused: release tags already exist (${vtags% }). A baseline is a one-time step for a repository with no releases yet; ship changes with single, batch or hotfix. If releases were deleted, find out who deleted them and why first."
+            [ -z "$(git tag --list 'rolled-back/*')" ] || fail "baseline refused: rolled-back/ markers exist, so releases were made here before. Ship changes with single, batch or hotfix."
+            [ "$ROLLOUT" = "full" ] || fail "baseline deploys nothing; run it with rollout=full"
+          fi
+          # Versions only go up: the newest release-shaped tag counts, whatever it is.
+          newest_tag="$({ git tag --list 'v*' | grep -E "$release_re" || true; } | sort_tags | tail -n 1)"
+          if [ -n "$INPUT_VERSION" ]; then
+            next_tag="$INPUT_VERSION"
+            case "$next_tag" in v*) ;; *) next_tag="v$next_tag" ;; esac
+            if ! [[ "$next_tag" =~ $release_re ]]; then fail "version must be a release tag like the ones this workflow creates ($release_re), got: $INPUT_VERSION"; fi
+            if [ -n "$newest_tag" ] && [ "$(printf '%s\n%s\n' "$newest_tag" "$next_tag" | sort_tags | tail -n 1)" != "$next_tag" ]; then
+              fail "version $next_tag must be above the newest release $newest_tag"
+            fi
+          elif [ "$TAG_STYLE" = "date" ]; then
+            base="v$(date -u +%Y.%m.%d)"
+            next_tag="$base"
+            n=2
+            while git rev-parse -q --verify "refs/tags/$next_tag" > /dev/null; do
+              next_tag="$base-$n"
+              n=$((n + 1))
+            done
+          elif [ -z "$newest_tag" ]; then
+            next_tag="v0.1.0"
+          else
+            # Bump the newest tag, rolled back or not, so a version is never reused.
+            IFS=. read -r major minor patch <<< "${newest_tag#v}"
+            next_tag="v$major.$minor.$((patch + 1))"
+          fi
+          if git rev-parse -q --verify "refs/tags/$next_tag" > /dev/null; then
+            fail "tag $next_tag already exists; give another version"
+          fi
+
+          # Full rollout, or which canary step this is.
+          IFS=, read -r -a steps <<< "$CANARY_STEPS"
+          percent=100
+          step_index=""
+          next_percent=""
+          flag_name=""
+          if [ "$ROLLOUT" = "canary" ]; then
+            if [ "$CANARY_METHOD" = "none" ] || [ -z "$CANARY_METHOD" ]; then
+              fail "canary refused: this app has no canary method (canary.method is none in ship-safely.json). Release with rollout=full."
+            fi
+            percent="${INPUT_PERCENT:-${steps[0]}}"
+            for i in "${!steps[@]}"; do
+              if [ "${steps[$i]}" = "$percent" ]; then step_index="$i"; fi
+            done
+            [ -n "$step_index" ] || fail "percent $percent is not one of the canary steps ($CANARY_STEPS)"
+            next_percent="${steps[$((step_index + 1))]:-}"
+            # Only the first step deploys; a later step widens what it shipped, and the 100% step
+            # tags this run's commit. So a later step goes on only while production still runs
+            # this commit: no merge to the default branch and no rollback since the last good step.
+            if [ "$step_index" != "0" ]; then
+              node .github/ship-safely/release-gate.mjs --canary-live --sha "$sha" --default-branch "$DEFAULT_BRANCH" \
+                || fail "canary step $percent% refused: production may not be running $sha (see above). Start the canary again from its first step (percent=${steps[0]}); that ships the commit this run releases (with mode=batch if more than one pull request is new since the last release)."
+            fi
+            if [ "$CANARY_METHOD" = "flag" ]; then
+              case "$INPUT_FLAG" in
+                ''|*[!A-Za-z0-9_-]*) fail "a feature-flag canary needs the flag input (letters, digits, - and _ only), got: '$INPUT_FLAG'" ;;
+              esac
+              flag_name="ROLLOUT_$(printf '%s' "$INPUT_FLAG" | sed -E 's/([a-z0-9])([A-Z])/\1_\2/g; s/[^A-Za-z0-9]+/_/g' | tr '[:lower:]' '[:upper:]')"
+            else
+              # Widening a canary must never deploy the code again: later steps act on the
+              # canary the first step started, so they need its id.
+              if [ -n "$INPUT_CANARY_ID" ] && ! [[ "$INPUT_CANARY_ID" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+                fail "canary_id must be the canary deployment URL or update group id, got: $INPUT_CANARY_ID"
+              fi
+              if [ "$CANARY_NEEDS_ID" = "true" ] && [ "$step_index" != "0" ] && [ -z "$INPUT_CANARY_ID" ]; then
+                fail "canary step $percent% needs canary_id (the canary deployment URL or update group id from the first step's summary); without it this step would start a second canary"
+              fi
+              if [ "$CANARY_NEEDS_PREVIOUS" = "true" ] && [ -z "$previous_sha" ]; then
+                fail "canary refused: there is no earlier release to share traffic with. Release with rollout=full (or use the feature-flag canary), then canary the next release."
+              fi
+            fi
+          elif [ "$ROLLOUT" != "full" ]; then
+            fail "rollout must be full or canary, got: $ROLLOUT"
+          fi
+          final=false
+          if [ "$percent" = "100" ]; then final=true; fi
+
+          # What the automatic rollback (the last steps of the deploy job) does if the deploy fails.
+          # The first step of a feature-flag canary ships the new code to everyone, so its rollback
+          # also puts the last release back. rollback_ref names it; rollback_sha is the commit that
+          # is checked out (never the tag name).
+          if [ -n "$flag_name" ] && [ "$step_index" = "0" ] && [ -n "$last_tag" ]; then
+            rollback_kind=flag-and-release
+            rollback_ref="$last_tag"
+            rollback_sha="$previous_sha"
+          elif [ -n "$flag_name" ]; then
+            rollback_kind=flag
+            rollback_ref="$sha"
+            rollback_sha="$sha"
+          elif [ -n "$last_tag" ]; then
+            rollback_kind=release
+            rollback_ref="$last_tag"
+            rollback_sha="$previous_sha"
+          else
+            rollback_kind=none
+            rollback_ref=""
+            rollback_sha=""
+          fi
+
+          put sha "$sha"
+          put last_tag "$last_tag"
+          put previous_sha "$previous_sha"
+          put next_tag "$next_tag"
+          put percent "$percent"
+          put step_index "$step_index"
+          put next_percent "$next_percent"
+          put final "$final"
+          put flag_name "$flag_name"
+          put rollback_kind "$rollback_kind"
+          put rollback_ref "$rollback_ref"
+          put rollback_sha "$rollback_sha"
+          if [ "$MODE" = "baseline" ]; then
+            echo "Baseline: tagging $sha as $next_tag. Nothing is deployed."
+          else
+            echo "Releasing $sha: rollout $ROLLOUT at $percent%, last release ${last_tag:-none}, new tag $next_tag when it reaches 100%."
+          fi
+      - name: Release gate
+        # A baseline deploys nothing and was refused above unless this is the first release.
+        if: inputs.mode != 'baseline'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          MODE: ${{ inputs.mode }}
+          LAST_TAG: ${{ steps.plan.outputs.last_tag }}
+        run: |
+          # Refuses (non-zero exit) unless this commit is the signed-off change; see RELEASING.md.
+          if [ -n "$LAST_TAG" ]; then
+            node .github/ship-safely/release-gate.mjs --sha "$SHA" --mode "$MODE" --last-tag "$LAST_TAG"
+          else
+            node .github/ship-safely/release-gate.mjs --sha "$SHA" --mode "$MODE"
+          fi
+
+{{#if when.prebuilt}}
+  # The build jobs check out, install and build with no environment and no secrets, and hand the
+  # files to the deploy job. Project code (install scripts, the build) never runs next to the
+  # production secrets.
+  build:
+    name: build
+    needs: gate
+    # A baseline builds and deploys nothing.
+    if: inputs.mode != 'baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out the release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+      - name: Build
+        run: |
+          {{run.build}}
+      - name: Pack the build
+        run: |
+          # The whole folder without the git history, as one file so modes and symlinks survive.
+          tar --exclude=./.git -czf "$RUNNER_TEMP/release.tgz" .
+      - name: Hand the build to the deploy job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+{{/if}}
+{{#if when.rollbackBuild}}
+  # What the automatic rollback would put back, built now, before production changes.
+  build-rollback:
+    name: build-rollback
+    needs: gate
+    if: needs.gate.outputs.rollback_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Check out what the rollback would put back
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit the gate resolved, never the tag name: a tag moved since cannot swap in
+          # other code.
+          ref: ${{ needs.gate.outputs.rollback_sha }}
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+      - name: Set up Bun
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        run: |
+          {{commands.install}}
+      - name: Build
+        run: |
+          {{run.build}}
+      - name: Pack the build
+        run: |
+          tar --exclude=./.git -czf "$RUNNER_TEMP/release.tgz" .
+      - name: Hand the build to the deploy job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rollback
+          path: ${{ runner.temp }}/release.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+{{/if}}
+  deploy:
+    name: deploy
+    needs:
+      - gate
+{{#if when.prebuilt}}
+      - build
+{{/if}}
+{{#if when.rollbackBuild}}
+      - build-rollback
+{{/if}}
+    # A baseline deploys nothing. build-rollback is skipped when there is nothing to go back to.
+    # When it failed, the job still starts, so that its second step can refuse with the reason
+    # before production changes.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && inputs.mode != 'baseline'{{#if when.prebuilt}} && needs.build.result == 'success'{{/if}} }}
+    runs-on: ubuntu-latest
+    # Every step below has its own timeout, so a hung deploy or health check fails as a step and
+    # the rollback steps still get their time. The steps add up to less than the job's timeout
+    # (a test of ship-safely checks the sum for every host).
+    timeout-minutes: 240
+    # The production environment: a required reviewer approves here when your GitHub plan allows it.
+    environment: production
+    permissions:
+      contents: read
+{{#if when.packages}}
+      packages: write
+{{/if}}
+    outputs:
+      canary_deployment: ${{ steps.canary.outputs.canary_deployment || inputs.canary_id }}
+    env:
+      DEPLOY_SHA: ${{ needs.gate.outputs.sha }}
+      PREVIOUS_SHA: ${{ needs.gate.outputs.previous_sha }}
+      PERCENT: ${{ needs.gate.outputs.percent }}
+      STEP_INDEX: ${{ needs.gate.outputs.step_index }}
+      CANARY_STEPS: "{{canary.steps}}"
+      CANARY_DEPLOYMENT: ${{ inputs.canary_id }}
+      CANARY_GROUP: ${{ inputs.canary_id }}
+      FLAG_NAME: ${{ needs.gate.outputs.flag_name }}
+      # What the automatic rollback puts back. Decided by the gate job, never by an input.
+      ROLLBACK_KIND: ${{ needs.gate.outputs.rollback_kind }}
+      ROLLBACK_REF: ${{ needs.gate.outputs.rollback_ref }}
+      ROLLBACK_SHA: ${{ needs.gate.outputs.rollback_sha }}
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+{{#if when.rollbackBuild}}
+      - name: Check the way back was built
+        timeout-minutes: 1
+        id: rollback-built
+        env:
+          ROLLBACK_BUILT: ${{ needs.build-rollback.result }}
+        run: |
+          # A failed deploy puts back the build that build-rollback made. Without that build there
+          # would be no way back, so stop here, before anything changes production.
+          if [ -n "$ROLLBACK_SHA" ]; then
+            ok=success
+          else
+            ok=skipped
+          fi
+          if [ "$ROLLBACK_BUILT" != "$ok" ]; then
+            if [ -n "$ROLLBACK_SHA" ]; then
+              echo "::error::$ROLLBACK_REF, which a failed deploy would put back, could not be built (build-rollback: ${ROLLBACK_BUILT:-unknown}). Nothing was deployed. Read the build-rollback log, fix the cause (often a registry outage, or a tool version that moved on), then start the release again."
+            else
+              echo "::error::There is no earlier release to go back to, yet build-rollback reports ${ROLLBACK_BUILT:-nothing}. Nothing was deployed. Start the release again."
+            fi
+            exit 1
+          fi
+          echo "The way back is ready (build-rollback: $ROLLBACK_BUILT)."
+{{/if}}
+      - name: Check out the ship-safely scripts
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The health checks use the scripts of this run's default-branch commit, never the
+          # release's (or the old release's) copy.
+          ref: ${{ github.sha }}
+          path: trusted
+          sparse-checkout: .github/ship-safely
+          persist-credentials: false
+{{#if when.prebuilt}}
+      - name: Get the build
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release-build
+{{/if}}
+{{#if when.rollbackBuild}}
+      - name: Get the build of what the rollback would put back
+        timeout-minutes: 5
+        if: needs.build-rollback.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rollback
+          path: ${{ runner.temp }}/rollback-build
+{{/if}}
+{{#if when.prebuilt}}
+      - name: Unpack the builds
+        timeout-minutes: 5
+        run: |
+          # The builds ran project code. Refuse a symlink that leads out of a build's folder: the
+          # deploy commands would follow it to files on the runner.
+          unpack() {
+            mkdir "$2"
+            tar -xzf "$1" -C "$2"
+            local root link target bad=""
+            root="$(cd "$2" && pwd -P)"
+            while IFS= read -r -d '' link; do
+              target="$(realpath -m -- "$link")"
+              case "$target" in "$root"|"$root"/*) ;; *) bad="$bad ${link#"$2"/}" ;; esac
+            done < <(find "$2" -type l -print0)
+            if [ -n "$bad" ]; then echo "::error::the build in $2 holds symlinks that point outside it:$bad"; exit 1; fi
+            echo "Unpacked $2."
+          }
+          unpack "$RUNNER_TEMP/release-build/release.tgz" release
+          if [ -f "$RUNNER_TEMP/rollback-build/release.tgz" ]; then unpack "$RUNNER_TEMP/rollback-build/release.tgz" rollback; fi
+{{/if}}
+{{#if when.buildsInDeploy}}
+      - name: Check out the release commit
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          path: release
+          persist-credentials: false
+{{/if}}
+      - name: Set up Node.js
+        timeout-minutes: 5
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+          package-manager-cache: false
+{{#if when.buildsInDeploy}}
+      # This host's deploy command builds the project with the token present (see the host's
+      # notes), so the install and build run here, in the job that holds the production secrets.
+      - name: Set up Bun
+        timeout-minutes: 5
+        if: env.SHIP_PM == 'bun'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Set up Python
+        timeout-minutes: 5
+        if: env.SHIP_PM == 'pip' || env.SHIP_PM == 'poetry' || env.SHIP_PM == 'pipenv' || env.SHIP_PM == 'uv'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.x"
+      - name: Set up the package manager
+        timeout-minutes: 5
+        run: |
+          case "$SHIP_PM" in
+            pnpm) npm install -g pnpm@10 ;;
+            yarn) npm install -g corepack && corepack enable ;;
+            poetry|pipenv|uv) pipx install "$SHIP_PM" ;;
+            *) echo "Nothing more to set up for $SHIP_PM." ;;
+          esac
+      - name: Install
+        timeout-minutes: 15
+        working-directory: release
+        run: |
+          {{commands.install}}
+      - name: Build
+        timeout-minutes: 20
+        working-directory: release
+        run: |
+          {{run.build}}
+{{/if}}
+      - name: Find the Compose file
+        timeout-minutes: 1
+        working-directory: release
+        run: |
+          # docker-vps reads SHIP_COMPOSE_FILE; other hosts ignore it.
+          for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+            if [ -f "$f" ]; then echo "SHIP_COMPOSE_FILE=$f" >> "$GITHUB_ENV"; break; fi
+          done
+      - name: Install the host CLI
+        timeout-minutes: 5
+        # Outside the project folder, so no project setting (an .npmrc, say) changes the install.
+        working-directory: ${{ runner.temp }}
+        run: |
+          {{run.cliInstall}}
+      - name: Production is about to change
+        timeout-minutes: 1
+        id: started
+        run: |
+          # Runs immediately before the first command that changes production. The rollback steps
+          # below only run when this step succeeded: a failure before here (getting the build, the
+          # host CLI) left production alone, so nothing is rolled back.
+          echo "Production changes from here on."
+      - name: Release to everyone
+        timeout-minutes: 30
+        id: full
+        if: inputs.rollout == 'full'
+        working-directory: release
+        env:
+          SHIP_ROLLOUT: full
+          {{recipe.secretsEnvProduction}}
+        run: |
+          {{commands.deployProduction}}
+      - name: Canary step
+        timeout-minutes: 30
+        id: canary
+        if: inputs.rollout == 'canary'
+        working-directory: release
+        env:
+          SHIP_ROLLOUT: canary
+          {{recipe.secretsEnvProduction}}
+        run: |
+          echo "Canary step $STEP_INDEX: $PERCENT% (steps $CANARY_STEPS)."
+{{#if when.canaryNative}}
+          # The host's own canary sends PERCENT% of traffic to this release.
+          {{commands.canary}}
+{{/if}}
+{{#if when.canaryFlag}}
+          # Feature-flag canary: ship the code on the first step, then raise the flag's percentage.
+          if [ "$STEP_INDEX" = "0" ]; then
+            {{commands.deployProduction}}
+          fi
+          export NAME="$FLAG_NAME" VALUE="$PERCENT"
+          {{commands.setEnv}}
+{{/if}}
+{{#if when.canaryOta}}
+          # Over-the-air canary: PERCENT% of app users get this update.
+          {{commands.canary}}
+{{/if}}
+{{#if when.canaryNone}}
+          echo "::error::canary refused: this app has no canary method (canary.method is none). Release with rollout=full."
+          exit 1
+{{/if}}
+{{#if when.web}}
+      - name: Health check on production
+        timeout-minutes: 5
+        env:
+          ROLLOUT: ${{ inputs.rollout }}
+        run: |
+          # A health answer that names its commit must name the released one. A native or
+          # over-the-air canary step serves both releases at once, so it is only checked for its
+          # status; a feature-flag canary already gave everyone the new code.
+          if [ "$ROLLOUT" = "full" ] || [ -n "$FLAG_NAME" ]; then
+            node trusted/.github/ship-safely/synthetic-check.mjs "{{urls.production}}" "{{urls.healthPath}}" --attempts 5 --expect-commit "$DEPLOY_SHA"
+          else
+            node trusted/.github/ship-safely/synthetic-check.mjs "{{urls.production}}" "{{urls.healthPath}}" --attempts 5
+          fi
+{{/if}}
+      # Automatic rollback. Every step below runs only when production started to change (the
+      # "started" step succeeded) and then a step failed or the run was cancelled; each one also
+      # waits for the one before it, so a failed check or checkout stops the rest. It stays in
+      # this job on purpose: this job was approved for production and already holds its secrets.
+      # Widening a canary never redeploys here either: the gate refused that before anything ran.
+      - name: Check there is something to go back to
+        timeout-minutes: 1
+        id: rollback-target
+        if: (failure() || cancelled()) && steps.started.outcome == 'success'
+{{#if when.rollbackBuild}}
+        env:
+          ROLLBACK_BUILT: ${{ needs.build-rollback.result }}
+{{/if}}
+        run: |
+          if [ "$ROLLBACK_KIND" = "none" ] || [ -z "$ROLLBACK_REF" ]; then
+            echo "::error::The deploy failed and there is no earlier release to go back to (this was the first one). Fix forward with a new pull request."
+            exit 1
+          fi
+{{#if when.deploysFromGit}}
+          # The host rebuilds the old release from git; its commands only need a folder to run in.
+          mkdir -p rollback
+{{/if}}
+{{#if when.rollbackBuild}}
+          if [ "$ROLLBACK_BUILT" != "success" ] || [ ! -d rollback ]; then
+            echo "::error::The deploy failed, and $ROLLBACK_REF could not be built before it (see the build-rollback job), so it cannot be put back here."
+            exit 1
+          fi
+{{/if}}
+          echo "Rolling back: $ROLLBACK_KIND ($ROLLBACK_REF)."
+{{#if when.buildsInDeploy}}
+      - name: Check out what to put back
+        timeout-minutes: 5
+        id: rollback-checkout
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-target.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit the gate resolved, never the tag name: a tag moved since cannot swap in
+          # other code.
+          ref: ${{ needs.gate.outputs.rollback_sha }}
+          path: rollback
+          persist-credentials: false
+      - name: Install what to put back
+        timeout-minutes: 15
+        id: rollback-install
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-checkout.outcome == 'success'
+        working-directory: rollback
+        run: |
+          {{commands.install}}
+      - name: Build what to put back
+        timeout-minutes: 20
+        id: rollback-build
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-install.outcome == 'success'
+        working-directory: rollback
+        run: |
+          {{run.build}}
+      - name: Find the Compose file of what to put back
+        timeout-minutes: 1
+        id: rollback-compose
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-build.outcome == 'success'
+        working-directory: rollback
+        run: |
+          # docker-vps reads SHIP_COMPOSE_FILE; other hosts ignore it.
+          for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+            if [ -f "$f" ]; then echo "SHIP_COMPOSE_FILE=$f" >> "$GITHUB_ENV"; break; fi
+          done
+{{/if}}
+{{#if when.prebuilt}}
+      - name: Find the Compose file of what to put back
+        timeout-minutes: 1
+        id: rollback-compose
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-target.outcome == 'success'
+        working-directory: rollback
+        run: |
+          # docker-vps reads SHIP_COMPOSE_FILE; other hosts ignore it.
+          for f in compose.yaml compose.yml docker-compose.yml docker-compose.yaml; do
+            if [ -f "$f" ]; then echo "SHIP_COMPOSE_FILE=$f" >> "$GITHUB_ENV"; break; fi
+          done
+{{/if}}
+{{#if when.canaryFlag}}
+      - name: Switch the flag off
+        timeout-minutes: 15
+        id: flag-off
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-compose.outcome == 'success' && (env.ROLLBACK_KIND == 'flag' || env.ROLLBACK_KIND == 'flag-and-release')
+        working-directory: rollback
+        env:
+          SHIP_ROLLBACK: flag
+          {{recipe.secretsEnvProduction}}
+        run: |
+          # flag-and-release: the old code goes back next, so the flag change belongs to it.
+          if [ "$ROLLBACK_KIND" = "flag-and-release" ]; then export DEPLOY_SHA="$ROLLBACK_SHA"; fi
+          export NAME="$FLAG_NAME" VALUE=0
+          {{commands.setEnv}}
+{{/if}}
+      # For flag-and-release this runs whether or not switching the flag off worked: the old
+      # build does not have the flagged code, so putting it back matters most. The summary reports
+      # the two outcomes separately, and the job fails if either failed.
+      - name: Put the previous release back
+        timeout-minutes: 30
+        id: rollback
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-compose.outcome == 'success' && (env.ROLLBACK_KIND == 'release' || env.ROLLBACK_KIND == 'flag-and-release')
+        working-directory: rollback
+        env:
+          SHIP_ROLLBACK: release
+          # Only during a canary: the canary this run started (or was given) is the one to stop.
+          CANARY_DEPLOYMENT: ${{ inputs.rollout == 'canary' && (steps.canary.outputs.canary_deployment || inputs.canary_id) || '' }}
+          {{recipe.secretsEnvProduction}}
+        run: |
+          {{commands.rollback}}
+{{#if when.web}}
+      - name: Health check after the rollback
+        timeout-minutes: 5
+        id: rollback-health
+        if: (failure() || cancelled()) && steps.started.outcome == 'success' && steps.rollback-compose.outcome == 'success' && steps.rollback.outcome != 'failure'
+        run: |
+          # The commit that was put back (for a later flag step, the release itself: only the
+          # flag changed).
+          node trusted/.github/ship-safely/synthetic-check.mjs "{{urls.production}}" "{{urls.healthPath}}" --attempts 5 --expect-commit "$ROLLBACK_SHA"
+{{/if}}
+      - name: Summary
+        timeout-minutes: 1
+        # always(): a cancelled run that rolled back still says what happened.
+        if: ${{ always() }}
+        env:
+          OUTCOME: ${{ job.status }}
+          STARTED: ${{ steps.started.outcome }}
+          RB_TARGET: ${{ steps.rollback-target.outcome }}
+{{#if when.buildsInDeploy}}
+          RB_CHECKOUT: ${{ steps.rollback-checkout.outcome }}
+          RB_INSTALL: ${{ steps.rollback-install.outcome }}
+          RB_BUILD: ${{ steps.rollback-build.outcome }}
+{{/if}}
+          RB_COMPOSE: ${{ steps.rollback-compose.outcome }}
+{{#if when.canaryFlag}}
+          RB_FLAG_OFF: ${{ steps.flag-off.outcome }}
+{{/if}}
+          RB_PUT_BACK: ${{ steps.rollback.outcome }}
+{{#if when.web}}
+          RB_HEALTH: ${{ steps.rollback-health.outcome }}
+{{/if}}
+          ROLLOUT: ${{ inputs.rollout }}
+          MODE: ${{ inputs.mode }}
+          FLAG: ${{ inputs.flag }}
+          NEXT_PERCENT: ${{ needs.gate.outputs.next_percent }}
+          NEXT_TAG: ${{ needs.gate.outputs.next_tag }}
+          CANARY_ID: ${{ steps.canary.outputs.canary_deployment || inputs.canary_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # The newest release (empty before the first one): what a flag step falls back to.
+          LAST_TAG: ${{ needs.gate.outputs.last_tag }}
+        run: |
+          # The rollback finished only if no rollback step failed and the last step it needed
+          # succeeded: the health check after it on web apps, otherwise the step that undid the
+          # change for this kind.
+          last="${RB_PUT_BACK:-}"
+          if [ "$ROLLBACK_KIND" = "flag" ]; then last="${RB_FLAG_OFF:-}"; fi
+{{#if when.web}}
+          last="${RB_HEALTH:-}"
+{{/if}}
+          # The first rollback step that did not succeed (skipped steps after it are expected).
+          failed=""
+          for pair in "rollback-target:${RB_TARGET:-}" "rollback-checkout:${RB_CHECKOUT:-}" "rollback-install:${RB_INSTALL:-}" \
+              "rollback-build:${RB_BUILD:-}" "rollback-compose:${RB_COMPOSE:-}" "flag-off:${RB_FLAG_OFF:-}" \
+              "rollback:${RB_PUT_BACK:-}" "rollback-health:${RB_HEALTH:-}"; do
+            case "${pair#*:}" in failure|cancelled) failed="${pair%%:*}"; break ;; esac
+          done
+          # Only the flag switch-off failed, and the previous release is back (and healthy on web
+          # apps). Only flag-and-release runs both of those steps. rollback.yml with an empty tag
+          # would then go one release further back and mark the good one, so only the flag is
+          # left to switch off.
+          flag_left=false
+          if [ "$failed" = "flag-off" ] && [ "${RB_PUT_BACK:-}" = "success" ] && [ "$last" = "success" ]; then
+            flag_left=true
+          fi
+          # What to run by hand when the rollback did not finish. This deploy was never tagged, so
+          # the newest release is still $ROLLBACK_REF, and rollback.yml with an empty tag would put
+          # back the release before it and mark it as rolled back: always name what goes back.
+          canary_arg=""
+{{#if when.canaryNative}}
+          # A native canary still in flight (Vercel) is aborted, not promoted over, with its id.
+          if [ "$ROLLOUT" = "canary" ] && [ -n "$CANARY_ID" ]; then canary_arg=" -f canary_id=$CANARY_ID"; fi
+{{/if}}
+          # A later flag step runs code that is not a release yet. rollback.yml's flag_only checks
+          # such a commit with the release gate as one change on the default branch: a hotfix
+          # commit (not on it) or a batch (a range) is refused, and so is a single change once
+          # the default branch has moved on. The last release with the flag off always works.
+          retry=""
+          retry_tag=""
+          if [ -n "$LAST_TAG" ]; then retry_tag="gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f tag=$LAST_TAG -f flag=$FLAG"; fi
+          case "$ROLLBACK_KIND" in
+            flag)
+              if [ "$MODE" = "single" ]; then
+                retry="gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f flag_only=true -f flag=$FLAG -f sha=$ROLLBACK_SHA"
+              else
+                retry="$retry_tag"
+              fi ;;
+            flag-and-release) if [ -n "$ROLLBACK_REF" ]; then retry="gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f tag=$ROLLBACK_REF -f flag=$FLAG"; fi ;;
+            *) if [ -n "$ROLLBACK_REF" ]; then retry="gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f tag=$ROLLBACK_REF$canary_arg"; fi ;;
+          esac
+          {
+            echo "## Production release ($ROLLOUT)"
+            echo ""
+            echo "- Commit: $DEPLOY_SHA"
+            if [ "$ROLLOUT" = "canary" ]; then echo "- Canary: $PERCENT% (steps $CANARY_STEPS)"; fi
+            echo "- Result: $OUTCOME"
+            if [ "$OUTCOME" != "success" ]; then
+              if [ "${STARTED:-}" != "success" ]; then
+                echo "- Production was not changed (the run stopped before the deploy), so nothing was rolled back."
+              elif [ "$last" = "success" ] && [ -z "$failed" ]; then
+                echo "- Production was rolled back automatically ($ROLLBACK_KIND: $ROLLBACK_REF) and every rollback step succeeded."
+              elif [ "$flag_left" = true ]; then
+                echo "- **The previous release ($ROLLBACK_REF) is back and healthy; only switching the flag off failed.** Do not run rollback.yml with an empty tag: it would put back the release before $ROLLBACK_REF and mark $ROLLBACK_REF as rolled back."
+                echo "- Switch the flag off on the release that is live: \`gh workflow run rollback.yml --ref ${DEFAULT_BRANCH:-main} -f flag_only=true -f flag=$FLAG -f sha=$ROLLBACK_SHA\`. The flag-off step's log says why it failed (often an expired host token)."
+              elif [ -z "$retry" ]; then
+                # Nothing to put back (no release before this one): never print an empty tag.
+                echo "- **The rollback did not finish: there is no earlier release to go back to** (no release was tagged before this deploy), so rollback.yml has nothing to put back. Fix forward with a new pull request, or undo the deploy in the host's dashboard."
+                if [ "$ROLLBACK_KIND" = "flag" ]; then echo "- flag_only cannot switch the flag off either: rollback.yml checks the canary commit as one change on the default branch, and this was a $MODE run."; fi
+                if [ -n "$failed" ]; then echo "- The first rollback step that failed is \`$failed\`; its log says why."; fi
+              else
+                echo "- **The rollback did not finish: run rollback.yml now**, with exactly this command: \`$retry\`."
+                if [ "$ROLLBACK_KIND" = "flag" ] && [ "$MODE" = "single" ]; then
+                  echo "- It switches the flag off on $ROLLBACK_SHA, the commit this canary runs. rollback.yml checks that commit with the release gate as one change on the default branch, so it is refused once the default branch has moved on since the canary started."
+                  if [ -n "$retry_tag" ]; then
+                    echo "- If it is refused, run this instead; it puts back $LAST_TAG, the last release, and switches the flag off: \`$retry_tag\`. Never use an empty tag: it would put back the release before $LAST_TAG and mark $LAST_TAG as rolled back."
+                  else
+                    echo "- If it is refused, there is no earlier release to put back: fix forward with a new pull request, or undo the deploy in the host's dashboard."
+                  fi
+                elif [ "$ROLLBACK_KIND" = "flag" ]; then
+                  echo "- It puts back $LAST_TAG, the last release, and switches the flag off. flag_only would be refused here: rollback.yml checks the canary commit as one change on the default branch, and this was a $MODE run. This deploy was never tagged, so rollback.yml with an empty tag would put back the release before $LAST_TAG and mark $LAST_TAG as rolled back."
+                else
+                  echo "- It names $ROLLBACK_REF on purpose. This deploy was never tagged, so rollback.yml with an empty tag would put back the release before $ROLLBACK_REF and mark $ROLLBACK_REF as rolled back."
+                fi
+                if [ -n "$failed" ]; then echo "- The first rollback step that failed is \`$failed\`; its log says why."; fi
+              fi
+              # A flag canary that also shipped new code undoes two things, each tried on its own.
+              if [ "$ROLLBACK_KIND" = "flag-and-release" ] && [ "${STARTED:-}" = "success" ]; then
+                echo "- Switching the flag off: ${RB_FLAG_OFF:-did not run}."
+                echo "- Putting the previous release ($ROLLBACK_REF) back: ${RB_PUT_BACK:-did not run}."
+              fi
+            elif [ "$ROLLOUT" = "canary" ] && [ -n "$NEXT_PERCENT" ]; then
+              hotfix=""
+              if [ "$MODE" = "hotfix" ]; then hotfix=", hotfix_sha=$DEPLOY_SHA"; fi
+              echo "- Next canary step, only after a yes: run deploy-production again on the default branch with rollout=canary, percent=$NEXT_PERCENT, mode=$MODE$hotfix${FLAG:+, flag=$FLAG}${CANARY_ID:+, canary_id=$CANARY_ID}."
+{{#if when.canaryOta}}
+              echo "- Over-the-air canary: copy the update group id from the Canary step log and pass it as canary_id."
+{{/if}}
+            else
+              echo "- Everyone now has this release. It is tagged $NEXT_TAG with a GitHub Release."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    # Named after the tag and the commit: the workflows read this name back (with the run id in
+    # the Release) to tell a Release this workflow published from one anybody else made.
+    name: release ${{ needs.gate.outputs.next_tag }} ${{ needs.gate.outputs.sha }}
+    needs:
+      - gate
+      - deploy
+    # After a successful deploy that reached 100% (a baseline has its own job below). deploy may
+    # follow a skipped build-rollback job, so say outright which results count.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.final == 'true' && needs.deploy.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Tag the release and publish it on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.next_tag }}
+          SHA: ${{ needs.gate.outputs.sha }}
+          LAST_TAG: ${{ needs.gate.outputs.last_tag }}
+          MODE: ${{ inputs.mode }}
+          ROLLOUT: ${{ inputs.rollout }}
+        run: |
+          notes="Released with ship-safely: $ROLLOUT rollout, $MODE release, commit $SHA."
+          if [ "$MODE" = "hotfix" ]; then
+            notes="$notes This is a hotfix: run the checks it skipped (qa and stress) afterwards, and merge the hotfix branch back into main."
+          fi
+          # Keep this line: it is how the workflows know this Release came from this run.
+          notes="$notes"$'\n\n'"ship-safely-run: $GITHUB_RUN_ID"
+          # GitHub lists the pull requests merged since the last release tag under the notes.
+          if [ -n "$LAST_TAG" ]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes "$notes" --generate-notes --notes-start-tag "$LAST_TAG"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes "$notes" --generate-notes
+          fi
+          echo "Tagged $SHA as $TAG and published the GitHub Release." >> "$GITHUB_STEP_SUMMARY"
+
+  # mode=baseline only: the first release, made once at setup. Same name as the release job, so the
+  # workflows trust its Release the same way. It runs in the production environment, so it waits
+  # for the production reviewer wherever your plan has one.
+  baseline:
+    name: release ${{ needs.gate.outputs.next_tag }} ${{ needs.gate.outputs.sha }}
+    needs: gate
+    if: inputs.mode == 'baseline' && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    permissions:
+      # Creating the tag and the Release; also lets the checks below see draft Releases.
+      contents: write
+    steps:
+      - name: Only the default branch can release, never a re-run
+        timeout-minutes: 1
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          # This workflow and the gate it runs must come from the default branch: a run started on
+          # any other branch would use that branch's copy of them. A hotfix is released from the
+          # default branch too, with its commit passed as hotfix_sha.
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Start this workflow on the default branch ($DEFAULT_BRANCH), not $GITHUB_REF. For a hotfix, pass its commit as hotfix_sha."
+            exit 1
+          fi
+          # A re-run reuses the first attempt's outputs (the gate's plan) and the commit
+          # of the default branch that attempt started on, so it could put an older release
+          # over a newer one. Only a fresh run, which plans again from the default branch as
+          # it is now, may go on.
+          if [ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]; then
+            echo "::error::This is attempt ${GITHUB_RUN_ATTEMPT:-unknown} of this run, and production runs are never re-run: a re-run reuses the earlier gate outputs and the old commit of $DEFAULT_BRANCH, so it could put an older release over a newer one. Start a fresh run instead: gh workflow run deploy-production.yml --ref $DEFAULT_BRANCH, with the inputs you need (see RELEASING.md)."
+            exit 1
+          fi
+      - name: Only an admin, and only before any release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          fail() { echo "::error::$*"; exit 1; }
+          # github.actor and github.triggering_actor are set by GitHub; whoever started the run
+          # cannot change them (a re-run is refused in the first step). Any API error refuses.
+          for who in "$ACTOR" "$TRIGGERING_ACTOR"; do
+            [ -n "$who" ] || fail "baseline refused: GitHub did not say who started this run"
+            perm="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$who/permission" --jq .permission)" || fail "baseline refused: could not read the permission of $who"
+            [ "$perm" = "admin" ] || fail "baseline refused: $who is not an admin of this repository (permission: ${perm:-none}). A repository admin starts the baseline."
+          done
+          # Nothing may exist yet: no release tag, no marker, no Release (drafts included). A
+          # writer's workflow can delete these, so a refusal here after they were deleted is a
+          # reason to find out who deleted them, never to delete more.
+          tags="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v" --jq '.[].ref')" || fail "baseline refused: could not list the tags"
+          tags="$(printf '%s\n' "$tags" | grep -E '^refs/tags/v[0-9]' | tr '\n' ' ' || true)"
+          [ -z "$tags" ] || fail "baseline refused: release tags already exist (${tags% })."
+          markers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/rolled-back/" --jq '.[].ref')" || fail "baseline refused: could not list the rolled-back/ markers"
+          [ -z "$markers" ] || fail "baseline refused: rolled-back/ markers exist, so releases were made here before."
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].id')" || fail "baseline refused: could not list the Releases"
+          [ -z "$releases" ] || fail "baseline refused: this repository already has GitHub Releases (drafts count too)."
+          echo "No release exists yet, and an admin started this run."
+      - name: Tag the baseline and publish it on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.next_tag }}
+          SHA: ${{ needs.gate.outputs.sha }}
+        run: |
+          notes="Baseline made at setup with ship-safely: production was already running commit $SHA, so this run deployed nothing."
+          # Keep this line: it is how the workflows know this Release came from this run.
+          notes="$notes"$'\n\n'"ship-safely-run: $GITHUB_RUN_ID"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --notes "$notes"
+          echo "Tagged $SHA as $TAG, the baseline release." >> "$GITHUB_STEP_SUMMARY"

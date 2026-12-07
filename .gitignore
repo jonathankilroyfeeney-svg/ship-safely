@@ -1,0 +1,6 @@
+node_modules/
+.personal-patterns
+*.log
+tests/.tmp/
+.env*
+.superpowers/
